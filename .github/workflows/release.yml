@@ -1,0 +1,72 @@
+name: Release
+
+# Push a tag such as v0.1.0 (or v0.1.0-rc.1 for a pre-release) to build the
+# portable Windows EXE and publish it as a GitHub Release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Build and publish llampipe.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-pc-windows-msvc
+      - run: cargo test --locked --target x86_64-pc-windows-msvc
+      # crt-static comes from .cargo/config.toml
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Verify version and DLL dependencies
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\llampipe.exe"
+          $tag = "${{ github.ref_name }}"
+          $version = ($tag -replace '^v', '') -replace '-.*$', ''
+          $out = (& $exe --version).Trim()
+          if ($out -ne "llampipe $version") { Write-Error "tag $tag does not match '$out'"; exit 1 }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $dumpbin /nologo /dependents $exe
+          $deps | Write-Host
+          if ($deps | Select-String -Pattern "vcruntime|msvcp|ucrtbase|api-ms-win-crt") {
+            Write-Error "EXE depends on the Visual C++ runtime"; exit 1
+          }
+
+      - name: Smoke test (loopback)
+        shell: pwsh
+        run: ./scripts/windows-smoke.ps1 -Exe target\x86_64-pc-windows-msvc\release\llampipe.exe
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\llampipe.exe dist\llampipe.exe
+          $hash = (Get-FileHash dist\llampipe.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  llampipe.exe" | Set-Content -Encoding ascii dist\llampipe.exe.sha256
+          $notes = @"
+          Windows 10/11 x64 用のポータブルな単一 EXE です。インストール不要で、通常ユーザーのまま実行できます（VC++ Redistributable も不要）。
+
+          - ``llampipe.exe`` を MAIN PC と GPU Worker PC の両方にコピーして使います。使い方は README を参照してください。
+          - SHA256: ``$hash``
+
+          ビルド: commit ${{ github.sha }}（GitHub Actions ``windows-latest``、MSVC、``+crt-static``）。
+          リリース前に Windows 上で全テスト、依存 DLL の検査、loopback の smoke test を実行しています。
+          "@
+          if ($tag -match '-') {
+            $notes += "`n**プレリリース:** 指定実機ペアでの E2E（docs/E2E.md）はまだ実施していません。`n"
+            $flags = @('--prerelease')
+          } else {
+            $flags = @()
+          }
+          $notes | Set-Content -Encoding utf8 notes.md
+          gh release create $tag dist\llampipe.exe dist\llampipe.exe.sha256 --title "llampipe $tag" --notes-file notes.md --verify-tag @flags

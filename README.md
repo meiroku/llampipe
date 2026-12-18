@@ -35,7 +35,11 @@ llampipe server  <===== direct TCP =====>  (bind 10.34.47.55:51001)
 
 配布物は `llampipe.exe` 1個です。インストール不要で、任意のフォルダーに置いて通常ユーザーで実行できます。
 
-GitHub Actions の `windows` ジョブが `llampipe-0.1.0-windows-x86_64` アーティファクトとして EXE を出力します。
+ビルド済みの EXE は [Releases](https://github.com/meiroku/llampipe/releases) から入手できます（`llampipe.exe` と、その SHA256 を記した `llampipe.exe.sha256`）。
+ダウンロード後、PowerShell の `Get-FileHash .\llampipe.exe` の結果が `llampipe.exe.sha256` と一致することを確認してください。
+
+リリースは `v*` タグの push で `.github/workflows/release.yml` が作成します（Windows 上でテスト、依存 DLL 検査、smoke test を実行してから公開）。`v0.1.0-rc.1` のように `-` を含むタグはプレリリースになります。
+各 push の CI でも、`llampipe-0.1.0-windows-x86_64` アーティファクトとして EXE が出力されます（保存期間は90日）。
 
 Windows で自分でビルドする場合（Rust と Visual Studio Build Tools が必要）:
 
