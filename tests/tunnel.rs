@@ -31,14 +31,30 @@ fn v4(addr: SocketAddr) -> SocketAddrV4 {
     }
 }
 
+/// Breaks a P2P link the way a vanished peer would: both ends receive a
+/// FIN. (A local `shutdown(Both)` would not wake a pending read on Windows.)
+struct Kill(std::net::TcpStream, std::net::TcpStream);
+
+impl Kill {
+    fn kill(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Write);
+        let _ = self.1.shutdown(std::net::Shutdown::Write);
+    }
+}
+
 /// A connected loopback TCP pair plus a handle that can break it.
-async fn tcp_pair() -> (TcpStream, TcpStream, std::net::TcpStream) {
+async fn tcp_pair() -> (TcpStream, TcpStream, Kill) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (a, b) = tokio::join!(TcpStream::connect(addr), listener.accept());
     let a = a.unwrap().into_std().unwrap();
-    let kill = a.try_clone().unwrap();
-    (TcpStream::from_std(a).unwrap(), b.unwrap().0, kill)
+    let b = b.unwrap().0.into_std().unwrap();
+    let kill = Kill(a.try_clone().unwrap(), b.try_clone().unwrap());
+    (
+        TcpStream::from_std(a).unwrap(),
+        TcpStream::from_std(b).unwrap(),
+        kill,
+    )
 }
 
 struct Ctx {
@@ -50,7 +66,7 @@ struct Ctx {
 
 impl Ctx {
     /// Provides one P2P link to server and worker; returns a kill handle.
-    async fn link(&self) -> std::net::TcpStream {
+    async fn link(&self) -> Kill {
         let (a, b, kill) = tcp_pair().await;
         self.to_server.send(a).unwrap();
         self.to_worker.send(b).unwrap();
@@ -243,7 +259,7 @@ async fn reconnects_after_p2p_loss_while_idle_and_during_session() {
         assert_eq!(roundtrip(ctx.client().await, b"one").await, b"one");
 
         // Break the idle P2P link; both sides must ask for a new one.
-        kill.shutdown(std::net::Shutdown::Both).unwrap();
+        kill.kill();
         let kill = ctx.link().await;
         assert_eq!(roundtrip(ctx.client().await, b"two").await, b"two");
         assert_eq!(ctx.server_connects.load(Ordering::SeqCst), 2);
@@ -254,7 +270,7 @@ async fn reconnects_after_p2p_loss_while_idle_and_during_session() {
         let mut buf = [0u8; 7];
         c.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"partial");
-        kill.shutdown(std::net::Shutdown::Both).unwrap();
+        kill.kill();
         let mut rest = Vec::new();
         let _ = c.read_to_end(&mut rest).await; // EOF or reset
         assert!(rest.is_empty());

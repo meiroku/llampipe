@@ -29,7 +29,7 @@ pub const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
 pub async fn run(args: WorkerArgs) -> Result<Infallible, String> {
     let cfg = P2pConfig::new(args.bind, args.peer, args.retry());
     let connect = async || p2p::connect_loop(&cfg).await;
-    Ok(serve(args.target, args.retry(), connect).await)
+    match serve(args.target, args.retry(), connect).await {}
 }
 
 /// Runs the worker forever. `connect` yields connected P2P streams.

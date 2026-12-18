@@ -44,7 +44,7 @@ pub async fn run(args: ServerArgs) -> Result<Infallible, String> {
     info!("frontend listening at {}", args.listen);
     let cfg = P2pConfig::new(args.bind, args.peer, args.retry());
     let connect = async || p2p::connect_loop(&cfg).await;
-    Ok(serve(&listener, args.retry(), connect).await)
+    match serve(&listener, args.retry(), connect).await {}
 }
 
 /// Runs the server forever on an already bound frontend. `connect` yields

@@ -312,6 +312,17 @@ class E2E:
                          [os.path.join(bindir, "ggml-rpc-server"), "-H", "127.0.0.1",
                           "-p", str(RPC)], env=env)
         rpc.wait_for("endpoint", 10)
+        r = subprocess.run(
+            ["ip", "netns", "exec", NS_MAIN, os.path.join(bindir, "llama-completion"),
+             "--rpc", f"127.0.0.1:{FRONTEND}", "--list-devices"],
+            capture_output=True, text=True, env=env, timeout=120)
+        dev = next((l.strip() for l in (r.stdout + r.stderr).splitlines()
+                    if l.strip().startswith("RPC0:")), "")
+        self.record("llama.cpp: --list-devices shows the worker's device through the tunnel",
+                    f"127.0.0.1:{FRONTEND}" in dev, dev or "no RPC device listed")
+        # Count only the RPC connections of the two generation runs below.
+        time.sleep(0.5)
+        rpc.mark()
         model_size = os.path.getsize(model)
         total_sessions = 0
         for run in (1, 2):
