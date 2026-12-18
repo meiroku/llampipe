@@ -12,9 +12,10 @@
 //!   `SO_EXCLUSIVEADDRUSE` is set instead, so that no other program can
 //!   take over the port while llampipe uses it.
 //! * `TCP_NODELAY` is enabled once connected.
-//! * `SO_LINGER` with a zero timeout is set once connected, so that a torn
-//!   down tunnel is closed with RST and the fixed port does not linger in
-//!   TIME_WAIT, which would block the immediate rebind needed to reconnect.
+//! * `SO_LINGER` with a zero timeout is set before `connect()`, so that a
+//!   torn down tunnel *or an abandoned connect attempt* is closed with RST
+//!   and the fixed port never lingers in FIN_WAIT/TIME_WAIT, which would
+//!   block the immediate rebind needed to reconnect.
 //! * TCP keepalive is enabled with short intervals so that a vanished peer
 //!   (PC restart, cable pulled) is detected while the tunnel is idle.
 
@@ -148,10 +149,19 @@ pub fn check_bind_address(bind: SocketAddrV4) -> io::Result<()> {
     socket.bind(SocketAddr::V4(SocketAddrV4::new(*bind.ip(), 0)))
 }
 
-/// One attempt: new socket, bind to the fixed local endpoint, connect to the
-/// peer with a timeout.
-pub async fn connect_once(cfg: &P2pConfig) -> Result<TcpStream, AttemptError> {
+/// Creates the P2P socket and binds it to the fixed local endpoint.
+///
+/// Zero linger is set here, *before* `connect()`: a connect attempt that is
+/// abandoned on timeout may already be half way through the handshake
+/// (SYN_RECV) or even established in the kernel. Closing such a socket
+/// gracefully would leave the fixed port in FIN_WAIT/TIME_WAIT for up to
+/// minutes and block every following bind. With zero linger any close is an
+/// immediate RST and the port is free again at once.
+pub fn new_p2p_socket(bind: SocketAddrV4) -> Result<TcpSocket, AttemptError> {
     let socket = TcpSocket::new_v4().map_err(AttemptError::Socket)?;
+    if let Err(e) = SockRef::from(&socket).set_linger(Some(Duration::ZERO)) {
+        warn!("could not set SO_LINGER on the P2P socket: {e}");
+    }
     // Deliberately no set_reuseaddr(): see module documentation. On Windows
     // SO_EXCLUSIVEADDRUSE additionally stops other programs from binding the
     // same port with SO_REUSEADDR while we use it.
@@ -160,11 +170,15 @@ pub async fn connect_once(cfg: &P2pConfig) -> Result<TcpStream, AttemptError> {
         debug!("could not set SO_EXCLUSIVEADDRUSE: {e}");
     }
     socket
-        .bind(SocketAddr::V4(cfg.bind))
-        .map_err(|err| AttemptError::Bind {
-            bind: cfg.bind,
-            err,
-        })?;
+        .bind(SocketAddr::V4(bind))
+        .map_err(|err| AttemptError::Bind { bind, err })?;
+    Ok(socket)
+}
+
+/// One attempt: new socket, bind to the fixed local endpoint, connect to the
+/// peer with a timeout.
+pub async fn connect_once(cfg: &P2pConfig) -> Result<TcpStream, AttemptError> {
+    let socket = new_p2p_socket(cfg.bind)?;
     let stream = match tokio::time::timeout(
         cfg.connect_timeout,
         socket.connect(SocketAddr::V4(cfg.peer)),
@@ -184,16 +198,14 @@ pub async fn connect_once(cfg: &P2pConfig) -> Result<TcpStream, AttemptError> {
     Ok(stream)
 }
 
-/// Applies TCP_NODELAY, zero linger and keepalive to a connected P2P socket.
-/// Failures are reported but are not fatal.
+/// Applies TCP_NODELAY and keepalive to a connected P2P socket (zero linger
+/// is already set by [`new_p2p_socket`]). Failures are reported but are not
+/// fatal.
 pub fn configure_stream(stream: &TcpStream) {
     if let Err(e) = stream.set_nodelay(true) {
         warn!("could not enable TCP_NODELAY on the P2P connection: {e}");
     }
     let sock = SockRef::from(stream);
-    if let Err(e) = sock.set_linger(Some(Duration::ZERO)) {
-        warn!("could not set SO_LINGER on the P2P connection: {e}");
-    }
     let base = TcpKeepalive::new()
         .with_time(KEEPALIVE_TIME)
         .with_interval(KEEPALIVE_INTERVAL);
@@ -344,6 +356,30 @@ mod tests {
         );
         let err = connect_once(&cfg).await.unwrap_err();
         assert!(err.to_string().contains("address not available"), "{err}");
+    }
+
+    /// Regression test: a socket that is dropped after the kernel completed
+    /// the handshake (as when the connect timeout fires at the wrong moment)
+    /// must not keep the fixed port busy.
+    #[tokio::test]
+    async fn dropped_socket_frees_the_fixed_port_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(peer) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(bind) = probe.local_addr().unwrap() else {
+            unreachable!()
+        };
+        drop(probe);
+        for _ in 0..3 {
+            let socket = new_p2p_socket(bind).expect("fixed port must be free again");
+            let stream = socket.connect(SocketAddr::V4(peer)).await.unwrap();
+            // Dropped without configure_stream(): a graceful close here
+            // would leave `bind` in FIN_WAIT/TIME_WAIT.
+            drop(stream);
+            let _ = listener.accept().await;
+        }
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@
 
 - Linux 6.18.44-fc-v2836、iptables v1.8.10 (nf_tables)、Python 3.13.18
 - llampipe: release ビルド（Linux x86_64）、`cargo build --release`
-- 実施日: 2026-12-18
+- 実施日: 2026-12-18（不具合修正後に再実施）
 
 ## 結果: 19/19 合格
 
@@ -24,29 +24,29 @@
 | PASS | emulation: inbound TCP to a listening port is blocked by the firewall | blocked: TimeoutError |
 | PASS | startup: worker first, other side 5s later -> both [READY] | 0.1s after second start |
 | PASS | data: 1 bytes echoed through the tunnel, sha256 verified | OK sent=1 received=1 seconds=0.00 MBps=0.0 |
-| PASS | data: 1000 bytes echoed through the tunnel, sha256 verified | OK sent=1000 received=1000 seconds=0.00 MBps=4.5 |
-| PASS | data: 1048576 bytes echoed through the tunnel, sha256 verified | OK sent=1048576 received=1048576 seconds=0.00 MBps=597.6 |
-| PASS | data: 67108864 bytes echoed through the tunnel, sha256 verified | OK sent=67108864 received=67108864 seconds=0.08 MBps=1661.7 |
+| PASS | data: 1000 bytes echoed through the tunnel, sha256 verified | OK sent=1000 received=1000 seconds=0.00 MBps=3.5 |
+| PASS | data: 1048576 bytes echoed through the tunnel, sha256 verified | OK sent=1048576 received=1048576 seconds=0.00 MBps=863.7 |
+| PASS | data: 67108864 bytes echoed through the tunnel, sha256 verified | OK sent=67108864 received=67108864 seconds=0.11 MBps=1194.9 |
 | PASS | data: all sessions used the same P2P connection | P2P connects in this run: 1 |
 | PASS | llama.cpp: --list-devices shows the worker's device through the tunnel | RPC0: 127.0.0.1:50050 (16087 MiB, 16087 MiB free) |
 | PASS | llama.cpp run 1: model load + generation via --rpc 127.0.0.1:50050 | exit=0 0.1s, 18 RPC sessions, 1954378 bytes MAIN->worker (model 1185376 bytes), output='Once upon a time, there was a little girl named Lily. She loved to play outside ' |
 | PASS | llama.cpp run 2: model load + generation via --rpc 127.0.0.1:50050 | exit=0 0.1s, 18 RPC sessions, 1954378 bytes MAIN->worker (model 1185376 bytes), output='Once upon a time, there was a little girl named Lily. She loved to play outside ' |
 | PASS | llama.cpp: every RPC connection went through the same P2P connection | 36 tunnel sessions, 36 connections accepted by ggml-rpc-server, 0 P2P reconnects |
-| PASS | restart: worker killed and restarted -> reconnect and data OK | 0.6s to READY; OK sent=1048576 received=1048576 seconds=0.00 MBps=876.7 |
-| PASS | restart: server killed and restarted -> reconnect and data OK | 0.5s to READY; OK sent=1048576 received=1048576 seconds=0.00 MBps=870.8 |
-| PASS | network blip: link dropped for 5s while idle -> same P2P connection keeps working | OK sent=1048576 received=1048576 seconds=0.00 MBps=888.9 |
-| PASS | network outage: link dropped for ~40s -> keepalive detects loss, reconnect after restore | loss detected=True; READY 1.0s after restore; OK sent=1048576 received=1048576 seconds=0.00 MBps=755.4 |
+| PASS | restart: worker killed and restarted -> reconnect and data OK | 0.6s to READY; OK sent=1048576 received=1048576 seconds=0.00 MBps=819.5 |
+| PASS | restart: server killed and restarted -> reconnect and data OK | 0.6s to READY; OK sent=1048576 received=1048576 seconds=0.00 MBps=741.0 |
+| PASS | network blip: link dropped for 5s while idle -> same P2P connection keeps working | OK sent=1048576 received=1048576 seconds=0.00 MBps=694.2 |
+| PASS | network outage: link dropped for ~40s -> keepalive detects loss, reconnect after restore | loss detected=True; READY 1.0s after restore; OK sent=1048576 received=1048576 seconds=0.00 MBps=895.7 |
 | PASS | Ctrl+C: both processes exit with code 0 | exit codes [0, 0] |
-| PASS | startup: server first, other side 5s later -> both [READY] | 0.6s after second start |
+| PASS | startup: server first, other side 5s later -> both [READY] | 0.1s after second start |
 | PASS | port conflict: P2P port held by another socket -> 'address already in use', no socket reuse, connects once released | READY 1.5s after release |
-| PASS | trials: 20 cold starts in alternating order | 20/20 succeeded; time to READY after second start: min 0.1s / avg 0.2s / max 0.6s |
+| PASS | trials: 20 cold starts in alternating order | 20/20 succeeded; time to READY after second start: min 0.1s / avg 0.3s / max 1.1s |
 
 ## 補足
 
 - llama.cpp は1回の実行で 18 本の短い RPC 接続を順番に張りました。llampipe はすべてを同じ P2P 接続上のセッションとして処理し、ggml-rpc-server が受け付けた接続数とトンネルのセッション数が一致しています。MAIN→Worker の転送量（約 1.95 MB）はモデルサイズ（1.19 MB）を上回っており、重みがトンネル経由で Worker にアップロードされたことを示しています。
 - 「network outage」では、リンクを全断したまま TCP keepalive（無通信10秒後、3秒間隔）で両端が切断を検出し、リンク復旧後 1 秒以内に再接続しました。5 秒の瞬断では切断されず、同じ接続をそのまま使えました。
 - 「port conflict」では、別のソケットが P2P ポートを bind している間は `local bind failed: address already in use` を表示して再試行を続け（ポートの横取りはしない）、解放後に接続しました。
-- 過去の試行では、Ctrl+C 試験の直後に連続して行った「server first」の起動で READY まで 5.5 秒かかったことがあります。同じ namespace で直前に行った断線試験の conntrack 状態が残っていたためと考えられます（新しい namespace では毎回 0.6 秒以内）。llampipe 側は再試行で自動的に回復しています。
+- **この試験で見つかり修正した不具合:** GitHub Actions 上の実行で、長時間断の後に MAIN 側が `local bind failed: address already in use` を繰り返し、プロセスを再起動しても約40秒接続できないことがありました。原因は、ハンドシェイク途中で接続タイムアウト（3秒）に達した試行のソケットを通常クローズしていたことです。カーネル内で接続が進んでいたソケットが FIN_WAIT / TIME_WAIT として固定ポートを占有していました。`SO_LINGER=0` を `connect()` の前に設定するよう修正し、再現する unit test（`p2p::tests::dropped_socket_frees_the_fixed_port_immediately`）を追加しました。修正前にときどき見られた「server first の起動に 5.5 秒かかる」現象も、修正後は起きていません（0.1 秒）。
 - Firewall の無い Linux loopback では、まだ接続を試行していない側の OS が即座に RST を返すため、Simultaneous Open は両プロセスをほぼ同時に起動したときしか成立しません。この構成で試験しているのはそのためです。
 
 ## 参考: Windows（GitHub Actions `windows-latest`）での smoke test
