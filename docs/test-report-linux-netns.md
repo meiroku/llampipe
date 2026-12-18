@@ -46,7 +46,8 @@
 - llama.cpp は1回の実行で 18 本の短い RPC 接続を順番に張りました。llampipe はすべてを同じ P2P 接続上のセッションとして処理し、ggml-rpc-server が受け付けた接続数とトンネルのセッション数が一致しています。MAIN→Worker の転送量（約 1.95 MB）はモデルサイズ（1.19 MB）を上回っており、重みがトンネル経由で Worker にアップロードされたことを示しています。
 - 「network outage」では、リンクを全断したまま TCP keepalive（無通信10秒後、3秒間隔）で両端が切断を検出し、リンク復旧後 1 秒以内に再接続しました。5 秒の瞬断では切断されず、同じ接続をそのまま使えました。
 - 「port conflict」では、別のソケットが P2P ポートを bind している間は `local bind failed: address already in use` を表示して再試行を続け（ポートの横取りはしない）、解放後に接続しました。
-- **この試験で見つかり修正した不具合:** GitHub Actions 上の実行で、長時間断の後に MAIN 側が `local bind failed: address already in use` を繰り返し、プロセスを再起動しても約40秒接続できないことがありました。原因は、ハンドシェイク途中で接続タイムアウト（3秒）に達した試行のソケットを通常クローズしていたことです。カーネル内で接続が進んでいたソケットが FIN_WAIT / TIME_WAIT として固定ポートを占有していました。`SO_LINGER=0` を `connect()` の前に設定するよう修正し、再現する unit test（`p2p::tests::dropped_socket_frees_the_fixed_port_immediately`）を追加しました。修正前にときどき見られた「server first の起動に 5.5 秒かかる」現象も、修正後は起きていません（0.1 秒）。
+- **この試験で見つかり修正した不具合:** GitHub Actions 上の実行で、長時間断の後に MAIN 側が `local bind failed: address already in use` を繰り返し、プロセスを再起動しても約40秒接続できないことがありました。原因は、ハンドシェイク途中で接続タイムアウト（3秒）に達した試行のソケットを通常クローズしていたことです。カーネル内で接続が進んでいたソケットが FIN_WAIT / TIME_WAIT として固定ポートを占有していました。`SO_LINGER=0` を `connect()` の前に設定するよう修正し、再現する unit test（`p2p::tests::dropped_socket_frees_the_fixed_port_immediately`）を追加しました。
+- 「server first」の起動は、このコンテナでは 0.1 秒でしたが、GitHub Actions 上では修正後も 5〜10 秒かかることがあります。ログでは bind エラーはなく、後から起動した側の SYN が数秒間相手側の Firewall で破棄され、数回目の試行で成立しています。直前の試験で同じアドレス・ポートの組の接続を RST で閉じた直後に起きるため、Linux conntrack が直前の接続の状態（CLOSE、約10秒）を保持していることが原因と考えられます（模擬環境側の挙動で、未確定）。llampipe は再試行で自動的に回復しています。
 - Firewall の無い Linux loopback では、まだ接続を試行していない側の OS が即座に RST を返すため、Simultaneous Open は両プロセスをほぼ同時に起動したときしか成立しません。この構成で試験しているのはそのためです。
 
 ## 参考: Windows（GitHub Actions `windows-latest`）での smoke test
