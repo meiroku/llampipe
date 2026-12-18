@@ -228,6 +228,11 @@ pub fn describe_code(code: i32) -> ExitReport {
             false,
             false,
         ),
+        0xFFFF_FFFF if cfg!(windows) => (
+            Some("it was terminated by another program (taskkill /F, Stop-Process, ...)"),
+            false,
+            false,
+        ),
         0xC000_013A => (None, false, true),
         127 if cfg!(unix) => (
             Some(
@@ -549,6 +554,9 @@ mod tests {
         assert!(describe_code(0xC000_001D_u32 as i32).fatal);
         let r = describe_code(0xC000_013A_u32 as i32);
         assert!(r.ctrl_c && !r.fatal);
+        let r = describe_code(-1);
+        assert_eq!(r.what, "exit code 0xFFFFFFFF");
+        assert_eq!(r.hint.is_some(), cfg!(windows));
         let r = describe_code(1);
         assert_eq!(r.what, "exit code 1");
         assert!(!r.fatal && r.hint.is_none());

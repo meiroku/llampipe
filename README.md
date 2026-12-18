@@ -29,6 +29,7 @@ llampipe server  <===== direct TCP =====>  (bind 10.34.47.55:51001)
 | network namespace とステートフルFirewallによる模擬E2E（実際の llama.cpp RPC、Worker 2台、`--rpc-server` を含む） | 合格 |
 | Windows x64 単一EXE（MSVC、`+crt-static`、Windowsシステム DLL のみに依存） | ビルド確認済み |
 | Windows 上の test / smoke test | 合格（GitHub Actions `windows-latest`: 全テスト、`dumpbin` による依存DLL検査、loopback 上の Simultaneous Open（片側を3秒遅れて起動）とデータ転送） |
+| Windows 上の `--rpc-server` と llama.cpp 公式版（1台・loopback） | 合格（GitHub Actions: 公式 `ggml-rpc-server.exe` の起動・再起動・強制終了時の停止、`--list-devices`、推論、`llama-bench`。`ggml-rpc-server.exe` を DLL なしで単体コピーすると動かないこと（0xC0000135）とその案内も確認） |
 | **指定実機ペア（10.34.47.48 ⇔ 10.34.47.55）でのE2E** | **未実施。[docs/E2E.md](docs/E2E.md) の手順で実施が必要** |
 
 仕様 §14.3 のとおり、実機E2Eを通過するまでは「動作確認済み」とはしません。
@@ -157,7 +158,7 @@ MAIN 側の P2P ポートは Worker の IP の最後の数字で決まるため�
 
 - `--rpc-server`（値なし）は `llampipe.exe` と同じフォルダーの `ggml-rpc-server.exe` を使います。別の場所なら `--rpc-server=C:\llama.cpp`（フォルダー）または `--rpc-server=C:\llama.cpp\ggml-rpc-server.exe` のように **`=` を付けて**指定します。
 - `ggml-rpc-server` に渡す追加オプションは `--` の後に書きます: `.\llampipe.exe worker 10.34.47.48 --rpc-server -- -d CUDA0 -c`。`-H` と `-p` は `--target` から llampipe が指定します。
-- **`ggml-rpc-server.exe` だけを別の場所にコピーしても動きません。** 同じリリースの DLL（`ggml*.dll` など。CUDA 版は CUDA の DLL も）と同じフォルダーにある必要があります。DLL が足りない場合、llampipe は `STATUS_DLL_NOT_FOUND` と対処を表示して終了します（再起動を繰り返しません）。
+- **`ggml-rpc-server.exe` だけを別の場所にコピーしても動きません**（llama.cpp 公式の Windows 版で確認）。`ggml.dll`、`ggml-base.dll` を読み込み、実行時に `ggml-rpc.dll` と `ggml-cpu-*.dll`（CUDA 版は CUDA の DLL も）を読み込むので、同じリリースの DLL と同じフォルダーにある必要があります。また Microsoft Visual C++ 再頒布可能パッケージ（`VCRUNTIME140.dll`、`MSVCP140.dll`）も必要です。DLL が足りない場合、llampipe は `STATUS_DLL_NOT_FOUND` と対処を表示して終了します（再起動を繰り返しません）。
 - RPC server の出力は `[RPC]` 付きで表示されます。終了した場合は 1 秒後に再起動し、失敗が続く間は間隔を最大 30 秒まで延ばします。
 - `--target` で既に RPC server が動いていれば、それを使い、新たには起動しません。
 - llampipe が強制終了された場合も、RPC server は一緒に終了します（Windows の Job Object）。

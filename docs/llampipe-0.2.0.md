@@ -96,7 +96,7 @@ Worker 側は 0.2.0 でも1台につき1プロセス（`llampipe worker MAIN_IP`
 - `--rpc-server=PATH`: PATH がフォルダーならその中の `ggml-rpc-server.exe`、ファイルならそのファイル（Windows では `.exe` を省略可）。値は必ず `=` で付ける（`--rpc-server 10.34.47.48` は「値なしの `--rpc-server`」と「MAIN_IP」と解釈される）。
 - 見つからなければ終了コード 2。
 
-**`ggml-rpc-server.exe` は単体では動かない。** llama.cpp の Windows 配布物では、`ggml-rpc-server.exe` は同じフォルダーの DLL（`ggml.dll`、`ggml-base.dll`、`ggml-cpu-*.dll`、`ggml-rpc.dll` など。CUDA 版は CUDA の DLL も）を使う。そのため、`llampipe.exe` を llama.cpp のフォルダーにコピーして `--rpc-server` を付けるのが標準的な使い方になる。
+**`ggml-rpc-server.exe` は単体では動かない**（llama.cpp 公式の Windows CPU 版 `b13435` で確認）。`ggml.dll` と `ggml-base.dll` をインポートし、実行時に同じフォルダーの `ggml-rpc.dll` と CPU バックエンド `ggml-cpu-*.dll`（CUDA 版は CUDA の DLL も）を読み込む。さらに Microsoft Visual C++ ランタイム（`VCRUNTIME140.dll`、`MSVCP140.dll`）も必要。そのため、`llampipe.exe` を llama.cpp のフォルダーにコピーして `--rpc-server` を付けるのが標準的な使い方になる。
 
 ### 5.2 起動
 
@@ -112,12 +112,13 @@ Worker 側は 0.2.0 でも1台につき1プロセス（`llampipe worker MAIN_IP`
 
   | コード | 意味 | 表示する対処 |
   |---|---|---|
-  | `0xC0000135` | DLL が見つからない | 同じリリースの DLL と同じフォルダーに置く（llampipe.exe をそのフォルダーへ） |
+  | `0xC0000135` | DLL が見つからない | 同じリリースの DLL と同じフォルダーに置く（llampipe.exe をそのフォルダーへ）。VC++ ランタイムも必要 |
   | `0xC0000139` | DLL のエントリポイントが無い | exe と DLL のリリースが混在している |
   | `0xC000007B` | イメージ形式が不正 | DLL の破損・アーキテクチャ違い。展開し直す |
   | `0xC000001D` | 不正な命令 | この CPU で使えない命令を使うビルド。別のビルドを使う |
   | `127`（Linux） | 共有ライブラリが見つからない | `libggml*.so` と同じ場所に置く |
 
+- `0xFFFFFFFF`（Windows）は他のプログラムによる強制終了（`taskkill /F`、`Stop-Process` など）として表示し、再起動する。
 - Ctrl+C はコンソール上の全プロセスに届くので、RPC server の Ctrl+C による終了（`0xC000013A` / SIGINT）は情報として表示するだけにする。
 - RPC server が（再）起動中に `OPEN` が来た場合、worker は接続拒否の間 RPC target への接続を最大 3000 ms 再試行してから `OPEN_ERR` を返す（`--rpc-server` を指定したときだけ。server 側の `OPEN` タイムアウト 5000 ms より短い）。
 
