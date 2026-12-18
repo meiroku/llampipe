@@ -140,6 +140,11 @@ def setup_netns():
     sh("ip", "netns", "add", NS_LAN)
     ns(NS_LAN, "ip", "link", "add", "lpbr", "type", "bridge")
     ns(NS_LAN, "ip", "link", "set", "lpbr", "up")
+    # A LAN switch forwards frames; it does not track TCP. With br_netfilter
+    # loaded (Docker loads it on CI runners) bridged frames would otherwise
+    # pass through netfilter/conntrack inside lp-lan.
+    ns(NS_LAN, "sh", "-c", "for f in /proc/sys/net/bridge/bridge-nf-call-*; do "
+       "[ -w \"$f\" ] && echo 0 > \"$f\"; done; true", check=False)
     for n, dev, ip in HOSTS:
         sh("ip", "netns", "add", n)
         sh("ip", "link", "add", dev, "type", "veth", "peer", "name", dev + "b")
@@ -155,6 +160,23 @@ def setup_netns():
         ns(n, "iptables", "-A", "INPUT", "-m", "conntrack", "--ctstate",
            "ESTABLISHED,RELATED", "-j", "ACCEPT")
         ns(n, "iptables", "-A", "INPUT", "-p", "tcp", "-j", "DROP")
+
+
+def forget_connections():
+    """Start a scenario with empty connection tracking on every host.
+
+    Scenarios reuse the same 4-tuples. A scenario that SIGKILLs llampipe
+    leaves conntrack entries behind (e.g. SYN_SENT from the last reconnect
+    attempt), and the next scenario's retries keep refreshing them. How a
+    kernel treats a simultaneous open on such a stale entry varies; on a CI
+    kernel it once kept 52055 <-> 51001 from connecting for over a minute.
+    Restart-in-place with a stale state is covered by the trials scenario;
+    the other scenarios should not depend on what ran before them."""
+    if shutil.which("conntrack"):
+        for n, _, _ in HOSTS:
+            ns(n, "conntrack", "-F", check=False)
+    else:
+        time.sleep(12)  # outlive the 10 s CLOSE timeout at least
 
 
 def blackhole(on):
@@ -276,19 +298,25 @@ class E2E:
         return dict(os.environ, LD_LIBRARY_PATH=self.args.llama_bin)
 
     def llama_devices(self, rpc):
-        r = subprocess.run(["ip", "netns", "exec", NS_MAIN, self.llama_tool(), "--rpc", rpc,
-                            "--list-devices"], capture_output=True, text=True,
-                           env=self.llama_env(), timeout=120)
+        try:
+            r = subprocess.run(["ip", "netns", "exec", NS_MAIN, self.llama_tool(), "--rpc", rpc,
+                                "--list-devices"], capture_output=True, text=True,
+                               env=self.llama_env(), timeout=120)
+        except subprocess.TimeoutExpired:
+            return ["(llama.cpp --list-devices did not finish within 120 s)"]
         return [l.strip() for l in (r.stdout + r.stderr).splitlines()
                 if l.strip().startswith("RPC")]
 
     def llama_generate(self, rpc, logname):
         t0 = time.time()
-        r = subprocess.run(
-            ["ip", "netns", "exec", NS_MAIN, self.llama_tool(), "-m", self.args.model,
-             "--rpc", rpc, "-ngl", "99", "-n", "32", "-p", "Once upon a time", "-no-cnv",
-             "-s", "1", "--temp", "0"],
-            capture_output=True, text=True, env=self.llama_env(), timeout=300)
+        try:
+            r = subprocess.run(
+                ["ip", "netns", "exec", NS_MAIN, self.llama_tool(), "-m", self.args.model,
+                 "--rpc", rpc, "-ngl", "99", "-n", "32", "-p", "Once upon a time", "-no-cnv",
+                 "-s", "1", "--temp", "0"],
+                capture_output=True, text=True, env=self.llama_env(), timeout=300)
+        except subprocess.TimeoutExpired:
+            return False, "llama.cpp did not finish within 300 s"
         dt = time.time() - t0
         with open(os.path.join(self.logdir, f"{logname}.log"), "w") as f:
             f.write(r.stdout + "\n---- stderr ----\n" + r.stderr)
@@ -527,6 +555,7 @@ class E2E:
     def scenario_short_cli(self):
         """`llampipe worker MAIN_IP` + `llampipe server WORKER_IP`."""
         self.stop_all()
+        forget_connections()
         echo = self.helper("echo-rpc", NS_WORKER, "echo", RPC)
         echo.wait_for("echo ready", 5)
         w = self.llampipe("short-worker", NS_WORKER, "worker", IP_MAIN)
@@ -547,6 +576,7 @@ class E2E:
     def scenario_multi(self):
         """One server process for two workers."""
         self.stop_all()
+        forget_connections()
         llama = self.llama_available()
         if llama:
             backs = [self.start(f"ggml-rpc-server-{n}", n,
@@ -603,6 +633,7 @@ class E2E:
     def scenario_rpc_server(self):
         """`worker --rpc-server` starts, restarts and stops ggml-rpc-server."""
         self.stop_all()
+        forget_connections()
         if not self.llama_available():
             self.record("0.2.0 --rpc-server: skipped (no --llama-bin/--model)", True)
             return

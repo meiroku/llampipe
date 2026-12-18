@@ -52,6 +52,8 @@ jobs:
           test -n "$rpc"
           echo "LLAMA_BIN=$(dirname "$rpc")" >> "$GITHUB_ENV"
           curl -fsSL --retry 3 -o stories260K.gguf https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+      - name: Install conntrack (lets the E2E reset connection tracking between scenarios)
+        run: sudo apt-get install -y conntrack || true
       - name: E2E
         run: >-
           sudo python3 scripts/e2e_netns.py --trials 10 --report e2e-report.md

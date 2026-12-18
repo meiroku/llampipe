@@ -229,6 +229,7 @@ Worker で `--rpc-server` を使うと、RPC server の出力が `[RPC]` 付き�
 | `local bind failed: address already in use` | 同じP2Pポートで別の llampipe や他プログラムが動いていないか。llampipe は解放されるまで再試行を続ける（強制的な再利用はしない） |
 | `local bind failed: access denied` / `frontend listener failed: ... access` | Hyper-V / WSL / Docker が予約したポート範囲の可能性。`netsh interface ipv4 show excludedportrange protocol=tcp` で確認し、範囲外のポートを使う |
 | `connect timeout` が続く | 相手側も起動しているか。`--bind` と `--peer` が両端で逆になっているか。ネットワークが同時接続を通すか |
+| 両端を停止直後に再起動したら `connect timeout` が続く | 途中の Firewall が前回の接続の状態を覚えている可能性があります。両端を止めて2分ほど待ってから起動し直してください（模擬環境で一度だけ観測、原因は未確定） |
 | `peer unreachable or filtered` | 相手PCに到達できない、または相手側でまだ llampipe が接続を試行していない |
 | `handshake ... mismatch` | 相手が llampipe（0.1.0 / 0.2.0）か。server と worker を正しく起動しているか（llampipe 以外のプログラムとは接続できない） |
 | `frontend listener failed` | 50050 を他プロセスが使用していないか |
