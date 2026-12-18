@@ -103,8 +103,40 @@ fn announce(plan: &Plan, rpc: Option<&RpcServerSpec>) {
     }
 }
 
+/// Ctrl+C listener that is registered as soon as it is created (unlike
+/// `tokio::signal::ctrl_c()`, which registers at its first poll), so that a
+/// Ctrl+C during startup ends llampipe cleanly as well.
+struct CtrlC {
+    #[cfg(unix)]
+    inner: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    inner: tokio::signal::windows::CtrlC,
+}
+
+impl CtrlC {
+    fn new() -> io::Result<CtrlC> {
+        #[cfg(unix)]
+        let inner = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        #[cfg(windows)]
+        let inner = tokio::signal::windows::ctrl_c()?;
+        Ok(CtrlC { inner })
+    }
+
+    async fn recv(&mut self) {
+        self.inner.recv().await;
+    }
+}
+
 async fn run(plan: Plan, rpc: Option<RpcServerSpec>) -> ExitCode {
+    let ctrl_c = CtrlC::new();
     announce(&plan, rpc.as_ref());
+    let mut ctrl_c = match ctrl_c {
+        Ok(c) => Some(c),
+        Err(e) => {
+            log::warn(format_args!("Ctrl+C handler unavailable: {e}"));
+            None
+        }
+    };
 
     // Local P2P addresses must belong to this PC (checked before any attempt).
     for bind in plan.binds() {
@@ -133,20 +165,17 @@ async fn run(plan: Plan, rpc: Option<RpcServerSpec>) -> ExitCode {
     };
     tokio::pin!(work);
 
-    // `biased`: the Ctrl+C handler is registered (first poll) before the
-    // work starts, so an early Ctrl+C is never lost.
+    let interrupted = async {
+        match ctrl_c.as_mut() {
+            Some(c) => c.recv().await,
+            None => std::future::pending().await,
+        }
+    };
     let fatal = tokio::select! {
-        biased;
-        signal = tokio::signal::ctrl_c() => match signal {
-            Ok(()) => {
-                log::info(format_args!("Ctrl+C received; shutting down"));
-                return ExitCode::SUCCESS;
-            }
-            Err(e) => {
-                log::warn(format_args!("Ctrl+C handler unavailable: {e}"));
-                (&mut work).await
-            }
-        },
+        () = interrupted => {
+            log::info(format_args!("Ctrl+C received; shutting down"));
+            return ExitCode::SUCCESS;
+        }
         result = &mut work => result,
     };
     match fatal {
