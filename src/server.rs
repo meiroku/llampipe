@@ -23,10 +23,16 @@ pub async fn bind_frontend(listen: SocketAddrV4) -> Result<TcpListener, String> 
     TcpListener::bind(SocketAddr::V4(listen))
         .await
         .map_err(|e| {
-            let hint = if e.kind() == std::io::ErrorKind::AddrInUse {
-                " (another program or llampipe instance already listens on this port)"
-            } else {
-                ""
+            let hint = match e.kind() {
+                std::io::ErrorKind::AddrInUse => {
+                    " (another program or llampipe instance already listens on this port)"
+                }
+                std::io::ErrorKind::PermissionDenied => {
+                    " (on Windows the port may be reserved by Hyper-V/WSL: check \
+                     `netsh interface ipv4 show excludedportrange protocol=tcp` \
+                     and use another --listen port)"
+                }
+                _ => "",
             };
             format!("frontend listener failed: cannot listen on {listen}: {e}{hint}")
         })

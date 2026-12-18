@@ -8,7 +8,9 @@
 //!
 //! Socket options:
 //! * `SO_REUSEADDR` is never set (on Windows it would allow binding a port
-//!   that is in use and enable socket hijacking).
+//!   that is in use and enable socket hijacking). On Windows
+//!   `SO_EXCLUSIVEADDRUSE` is set instead, so that no other program can
+//!   take over the port while llampipe uses it.
 //! * `TCP_NODELAY` is enabled once connected.
 //! * `SO_LINGER` with a zero timeout is set once connected, so that a torn
 //!   down tunnel is closed with RST and the fixed port does not linger in
@@ -104,6 +106,12 @@ impl fmt::Display for AttemptError {
                      network adapter of this PC; check --bind with ipconfig)",
                     bind.ip()
                 ),
+                io::ErrorKind::PermissionDenied => write!(
+                    f,
+                    "local bind failed: access denied for {bind} ({err}); on Windows the port may \
+                     be in a range reserved by Hyper-V/WSL, check with \
+                     `netsh interface ipv4 show excludedportrange protocol=tcp` and choose another port"
+                ),
                 _ => write!(f, "local bind failed: {err}"),
             },
             AttemptError::Connect(e) => match classify_connect(e) {
@@ -144,7 +152,13 @@ pub fn check_bind_address(bind: SocketAddrV4) -> io::Result<()> {
 /// peer with a timeout.
 pub async fn connect_once(cfg: &P2pConfig) -> Result<TcpStream, AttemptError> {
     let socket = TcpSocket::new_v4().map_err(AttemptError::Socket)?;
-    // Deliberately no set_reuseaddr(): see module documentation.
+    // Deliberately no set_reuseaddr(): see module documentation. On Windows
+    // SO_EXCLUSIVEADDRUSE additionally stops other programs from binding the
+    // same port with SO_REUSEADDR while we use it.
+    #[cfg(windows)]
+    if let Err(e) = SockRef::from(&socket).set_exclusive_address(true) {
+        debug!("could not set SO_EXCLUSIVEADDRUSE: {e}");
+    }
     socket
         .bind(SocketAddr::V4(cfg.bind))
         .map_err(|err| AttemptError::Bind {

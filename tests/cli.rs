@@ -1,9 +1,7 @@
 //! Tests of the `llampipe` executable: options, validation, exit codes and
 //! Ctrl+C handling.
 
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_llampipe");
 
@@ -190,6 +188,10 @@ fn frontend_port_in_use_is_fatal() {
 #[cfg(unix)]
 #[test]
 fn ctrl_c_exits_cleanly() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let bind = probe.local_addr().unwrap().to_string();
     drop(probe);

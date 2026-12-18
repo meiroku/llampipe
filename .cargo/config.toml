@@ -1,0 +1,6 @@
+# Link the MSVC C runtime statically so that llampipe.exe does not need the
+# Visual C++ Redistributable (specification §4). Note: a RUSTFLAGS
+# environment variable replaces these flags; if you set RUSTFLAGS, include
+# "-C target-feature=+crt-static" yourself.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
