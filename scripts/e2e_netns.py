@@ -6,9 +6,11 @@ Windows PCs, see docs/E2E.md). It emulates that environment as closely as
 Linux allows, so that the real executable can be tested end to end with a
 real TCP simultaneous open:
 
-* namespace ``lp-main``   = MAIN PC    10.34.47.48 (P2P port 52001)
-* namespace ``lp-worker`` = Worker PC  10.34.47.55 (P2P port 51001)
-* both connected by a veth pair, no router, no relay
+* namespace ``lp-main``    = MAIN PC      10.34.47.48 (P2P port 52001)
+* namespace ``lp-worker``  = Worker PC    10.34.47.55 (P2P port 51001)
+* namespace ``lp-worker2`` = 2nd Worker   10.34.47.56 (multi-worker tests)
+* all on one L2 segment (a bridge in namespace ``lp-lan``), no router,
+  no relay
 * each namespace has a *stateful firewall that silently drops every
   unsolicited inbound TCP packet* (like Windows Defender Firewall with no
   inbound rule): only packets of connections this host started are let in.
@@ -19,7 +21,11 @@ Scenarios: staggered start in both orders, data integrity through a fake
 RPC server, real llama.cpp (ggml-rpc-server + llama-completion) when
 available, worker/server restart, short network blip, long outage with
 keepalive detection, P2P port conflict, Ctrl+C, and repeated reconnect
-trials with success rate and timings.
+trials with success rate and timings. These use the 0.1.0 command line.
+
+0.2.0 scenarios: the short command line (``llampipe worker MAIN_IP`` /
+``llampipe server WORKER_IP``), one server process for two workers, and
+``worker --rpc-server`` starting and restarting the real ggml-rpc-server.
 
 Requires root (network namespaces + iptables). Usage:
 
@@ -40,10 +46,12 @@ import sys
 import threading
 import time
 
-NS_MAIN, NS_WORKER = "lp-main", "lp-worker"
-IP_MAIN, IP_WORKER = "10.34.47.48", "10.34.47.55"
+NS_MAIN, NS_WORKER, NS_WORKER2, NS_LAN = "lp-main", "lp-worker", "lp-worker2", "lp-lan"
+IP_MAIN, IP_WORKER, IP_WORKER2 = "10.34.47.48", "10.34.47.55", "10.34.47.56"
 P2P_MAIN, P2P_WORKER = 52001, 51001
-FRONTEND, RPC = 50050, 50052
+FRONTEND, FRONTEND2, RPC = 50050, 50051, 50052
+HOSTS = ((NS_MAIN, "lpm", IP_MAIN), (NS_WORKER, "lpw", IP_WORKER),
+         (NS_WORKER2, "lpw2", IP_WORKER2))
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -123,18 +131,22 @@ def helper_hold(port):
 # --------------------------------------------------------------------------
 
 def teardown_netns():
-    for n in (NS_MAIN, NS_WORKER):
+    for n in (NS_MAIN, NS_WORKER, NS_WORKER2, NS_LAN):
         sh("ip", "netns", "del", n, check=False)
 
 
 def setup_netns():
     teardown_netns()
-    sh("ip", "netns", "add", NS_MAIN)
-    sh("ip", "netns", "add", NS_WORKER)
-    sh("ip", "link", "add", "lpm", "type", "veth", "peer", "name", "lpw")
-    sh("ip", "link", "set", "lpm", "netns", NS_MAIN)
-    sh("ip", "link", "set", "lpw", "netns", NS_WORKER)
-    for n, dev, ip in ((NS_MAIN, "lpm", IP_MAIN), (NS_WORKER, "lpw", IP_WORKER)):
+    sh("ip", "netns", "add", NS_LAN)
+    ns(NS_LAN, "ip", "link", "add", "lpbr", "type", "bridge")
+    ns(NS_LAN, "ip", "link", "set", "lpbr", "up")
+    for n, dev, ip in HOSTS:
+        sh("ip", "netns", "add", n)
+        sh("ip", "link", "add", dev, "type", "veth", "peer", "name", dev + "b")
+        sh("ip", "link", "set", dev, "netns", n)
+        sh("ip", "link", "set", dev + "b", "netns", NS_LAN)
+        ns(NS_LAN, "ip", "link", "set", dev + "b", "master", "lpbr")
+        ns(NS_LAN, "ip", "link", "set", dev + "b", "up")
         ns(n, "ip", "link", "set", "lo", "up")
         ns(n, "ip", "addr", "add", f"{ip}/24", "dev", dev)
         ns(n, "ip", "link", "set", dev, "up")
@@ -233,10 +245,56 @@ class E2E:
         return self.start(name, nsname, [sys.executable, os.path.abspath(__file__),
                                          "--helper", *map(str, hargs)])
 
-    def client(self, size, seed=1):
+    def client(self, size, seed=1, port=FRONTEND):
         r = ns(NS_MAIN, sys.executable, os.path.abspath(__file__), "--helper",
-               "client", str(FRONTEND), str(size), str(seed), check=False)
+               "client", str(port), str(size), str(seed), check=False)
         return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+    def llampipe(self, name, nsname, *argv, env=None):
+        return self.start(name, nsname, [self.args.bin, *argv], env)
+
+    def drop(self, *procs):
+        for p in procs:
+            p.stop()
+            if p in self.procs:
+                self.procs.remove(p)
+
+    # -- llama.cpp ------------------------------------------------------------
+    def llama_available(self):
+        bindir, model = self.args.llama_bin, self.args.model
+        return bool(bindir and model and os.path.exists(os.path.join(bindir, "ggml-rpc-server"))
+                    and os.path.exists(model) and self.llama_tool())
+
+    def llama_tool(self):
+        for name in ("llama-completion", "llama-cli"):
+            path = os.path.join(self.args.llama_bin or "", name)
+            if os.path.exists(path):
+                return path
+        return None
+
+    def llama_env(self):
+        return dict(os.environ, LD_LIBRARY_PATH=self.args.llama_bin)
+
+    def llama_devices(self, rpc):
+        r = subprocess.run(["ip", "netns", "exec", NS_MAIN, self.llama_tool(), "--rpc", rpc,
+                            "--list-devices"], capture_output=True, text=True,
+                           env=self.llama_env(), timeout=120)
+        return [l.strip() for l in (r.stdout + r.stderr).splitlines()
+                if l.strip().startswith("RPC")]
+
+    def llama_generate(self, rpc, logname):
+        t0 = time.time()
+        r = subprocess.run(
+            ["ip", "netns", "exec", NS_MAIN, self.llama_tool(), "-m", self.args.model,
+             "--rpc", rpc, "-ngl", "99", "-n", "32", "-p", "Once upon a time", "-no-cnv",
+             "-s", "1", "--temp", "0"],
+            capture_output=True, text=True, env=self.llama_env(), timeout=300)
+        dt = time.time() - t0
+        with open(os.path.join(self.logdir, f"{logname}.log"), "w") as f:
+            f.write(r.stdout + "\n---- stderr ----\n" + r.stderr)
+        text = r.stdout.strip().replace("\n", " ")
+        ok = r.returncode == 0 and len(text) > len("Once upon a time")
+        return ok, f"exit={r.returncode} {dt:.1f}s output={text[:60]!r}"
 
     def stop_all(self):
         for p in self.procs:
@@ -303,17 +361,16 @@ class E2E:
 
     def scenario_llama(self):
         bindir, model = self.args.llama_bin, self.args.model
-        if not (bindir and model and os.path.exists(os.path.join(bindir, "ggml-rpc-server"))
-                and os.path.exists(model)):
+        if not self.llama_available():
             self.record("llama.cpp: skipped (no --llama-bin/--model)", True)
             return
-        env = dict(os.environ, LD_LIBRARY_PATH=bindir)
+        env = self.llama_env()
         rpc = self.start("ggml-rpc-server", NS_WORKER,
                          [os.path.join(bindir, "ggml-rpc-server"), "-H", "127.0.0.1",
                           "-p", str(RPC)], env=env)
         rpc.wait_for("endpoint", 10)
         r = subprocess.run(
-            ["ip", "netns", "exec", NS_MAIN, os.path.join(bindir, "llama-completion"),
+            ["ip", "netns", "exec", NS_MAIN, self.llama_tool(),
              "--rpc", f"127.0.0.1:{FRONTEND}", "--list-devices"],
             capture_output=True, text=True, env=env, timeout=120)
         dev = next((l.strip() for l in (r.stdout + r.stderr).splitlines()
@@ -329,7 +386,7 @@ class E2E:
             self.server.mark()
             t0 = time.time()
             r = subprocess.run(
-                ["ip", "netns", "exec", NS_MAIN, os.path.join(bindir, "llama-completion"),
+                ["ip", "netns", "exec", NS_MAIN, self.llama_tool(),
                  "-m", model, "--rpc", f"127.0.0.1:{FRONTEND}", "-ngl", "99", "-n", "32",
                  "-p", "Once upon a time", "-no-cnv", "-s", "1", "--temp", "0"],
                 capture_output=True, text=True, env=env, timeout=300)
@@ -466,6 +523,129 @@ class E2E:
                   if times else f"0/{n} succeeded")
         self.record(f"trials: {n} cold starts in alternating order", failures == 0, detail)
 
+    # -- 0.2.0 scenarios ------------------------------------------------------
+    def scenario_short_cli(self):
+        """`llampipe worker MAIN_IP` + `llampipe server WORKER_IP`."""
+        self.stop_all()
+        echo = self.helper("echo-rpc", NS_WORKER, "echo", RPC)
+        echo.wait_for("echo ready", 5)
+        w = self.llampipe("short-worker", NS_WORKER, "worker", IP_MAIN)
+        time.sleep(1)
+        s = self.llampipe("short-server", NS_MAIN, "server", IP_WORKER)
+        ok = s.wait_for(r"\[READY\]", 60) and w.wait_for(r"\[READY\]", 60)
+        port = 52000 + int(IP_WORKER.split(".")[-1])
+        derived = (f"bind={IP_WORKER}:{P2P_WORKER} peer={IP_MAIN}:{port}" in w.text()
+                   and f"bind={IP_MAIN}:{port} peer={IP_WORKER}:{P2P_WORKER}" in s.text()
+                   and f"local IP {IP_WORKER} auto-detected" in w.text()
+                   and f"local IP {IP_MAIN} auto-detected" in s.text())
+        ok2, out = self.client(1 << 20, seed=11) if ok else (False, "not ready")
+        self.record("0.2.0 short CLI: `worker 10.34.47.48` + `server 10.34.47.55` -> local IPs "
+                    f"auto-detected, ports {P2P_WORKER}/{port} derived on both sides, data OK",
+                    ok and derived and ok2, f"derived={derived}; {out}")
+        self.drop(w, s, echo)
+
+    def scenario_multi(self):
+        """One server process for two workers."""
+        self.stop_all()
+        llama = self.llama_available()
+        if llama:
+            backs = [self.start(f"ggml-rpc-server-{n}", n,
+                                [os.path.join(self.args.llama_bin, "ggml-rpc-server"),
+                                 "-H", "127.0.0.1", "-p", str(RPC)], env=self.llama_env())
+                     for n in (NS_WORKER, NS_WORKER2)]
+            for b in backs:
+                b.wait_for("endpoint", 10)
+        else:
+            backs = [self.helper(f"echo-rpc-{n}", n, "echo", RPC) for n in (NS_WORKER, NS_WORKER2)]
+            for b in backs:
+                b.wait_for("echo ready", 5)
+        w1 = self.llampipe("multi-worker1", NS_WORKER, "worker", IP_MAIN)
+        w2 = self.llampipe("multi-worker2", NS_WORKER2, "worker", IP_MAIN)
+        s = self.llampipe("multi-server", NS_MAIN, "server", IP_WORKER, IP_WORKER2)
+        t0 = time.time()
+        ok = (s.wait_for("all 2 workers connected", 60) and w1.wait_for(r"\[READY\]", 30)
+              and w2.wait_for(r"\[READY\]", 30))
+        rpc = f"127.0.0.1:{FRONTEND},127.0.0.1:{FRONTEND2}"
+        self.record("0.2.0 multi-worker: `server 10.34.47.55 10.34.47.56` -> both tunnels [READY] "
+                    "in one process", ok and f"--rpc {rpc}" in s.text(),
+                    f"{time.time() - t0:.1f}s")
+        if llama:
+            devs = self.llama_devices(rpc)
+            self.record("0.2.0 multi-worker: llama.cpp --list-devices shows both workers",
+                        any(f"127.0.0.1:{FRONTEND}" in d for d in devs)
+                        and any(f"127.0.0.1:{FRONTEND2}" in d for d in devs), "; ".join(devs))
+            w1.mark()
+            w2.mark()
+            ok2, out = self.llama_generate(rpc, "llama-multi")
+            used = [len(re.findall("session opened", w.text())) for w in (w1, w2)]
+            self.record("0.2.0 multi-worker: llama.cpp generation split over both workers "
+                        f"(--rpc {rpc})", ok2 and all(used),
+                        f"{out}; RPC sessions per worker {used}")
+        else:
+            res = [self.client(1 << 20, seed=20 + i, port=p)
+                   for i, p in enumerate((FRONTEND, FRONTEND2))]
+            used = [len(re.findall("session opened", w.text())) for w in (w1, w2)]
+            self.record("0.2.0 multi-worker: data through both frontends, each to its worker",
+                        all(r[0] for r in res) and used == [1, 1],
+                        "; ".join(r[1] for r in res) + f"; sessions per worker {used}")
+        # Losing one worker does not disturb the other one.
+        s.mark()
+        self.drop(w2)
+        lost = s.wait_for("1 of 2 workers connected", 30)
+        w2 = self.llampipe("multi-worker2", NS_WORKER2, "worker", IP_MAIN)
+        back = s.wait_for("all 2 workers connected", 60)
+        w1_ok = f"[{IP_WORKER}] P2P connection lost" not in s.text()
+        self.record("0.2.0 multi-worker: worker2 killed -> server reports 1 of 2, worker1 stays "
+                    "connected, worker2 rejoins after restart", lost and w1_ok and back,
+                    f"lost={lost} worker1 untouched={w1_ok} rejoined={back}")
+        self.drop(w1, w2, s, *backs)
+
+    def scenario_rpc_server(self):
+        """`worker --rpc-server` starts, restarts and stops ggml-rpc-server."""
+        self.stop_all()
+        if not self.llama_available():
+            self.record("0.2.0 --rpc-server: skipped (no --llama-bin/--model)", True)
+            return
+        w = self.llampipe("rpcsrv-worker", NS_WORKER, "worker", IP_MAIN,
+                          f"--rpc-server={self.args.llama_bin}", env=self.llama_env())
+        s = self.llampipe("rpcsrv-server", NS_MAIN, "server", IP_WORKER)
+        ok = (s.wait_for(r"\[READY\]", 60) and w.wait_for(r"\[READY\]", 30)
+              and w.wait_for(r"\[RPC\].*endpoint", 30))
+        ok2, out = self.llama_generate(f"127.0.0.1:{FRONTEND}", "llama-rpcsrv-1") if ok \
+            else (False, "not ready")
+        self.record("0.2.0 --rpc-server: worker starts the real ggml-rpc-server, llama.cpp "
+                    "generation through it", ok and ok2, out)
+
+        def child_pid():
+            r = sh("pgrep", "-P", str(w.p.pid), check=False)
+            return int(r.stdout.split()[0]) if r.stdout.split() else None
+
+        pid = child_pid()
+        restarted = False
+        if pid:
+            w.mark()
+            os.kill(pid, signal.SIGKILL)
+            restarted = (w.wait_for(r"ggml-rpc-server exited \(signal 9\)", 10)
+                         and w.wait_for(r"\[RPC\].*endpoint", 30))
+        ok3, out3 = self.llama_generate(f"127.0.0.1:{FRONTEND}", "llama-rpcsrv-2") \
+            if restarted else (False, "not restarted")
+        self.record("0.2.0 --rpc-server: ggml-rpc-server killed -> restarted by llampipe, "
+                    "generation works again", restarted and ok3, f"pid {pid}; {out3}")
+
+        pid = child_pid()
+        os.kill(w.p.pid, signal.SIGINT)  # llampipe only, not its process group
+        try:
+            code = w.p.wait(10)
+        except subprocess.TimeoutExpired:
+            code = None
+        deadline = time.time() + 10
+        while pid and os.path.exists(f"/proc/{pid}") and time.time() < deadline:
+            time.sleep(0.1)
+        gone = bool(pid) and not os.path.exists(f"/proc/{pid}")
+        self.record("0.2.0 --rpc-server: Ctrl+C on llampipe also ends ggml-rpc-server",
+                    code == 0 and gone, f"exit code {code}, child {pid} gone={gone}")
+        self.drop(w, s)
+
     def run(self):
         setup_netns()
         try:
@@ -482,6 +662,10 @@ class E2E:
             self.stop_all()
             self.scenario_start("server", 5)
             self.scenario_port_conflict()
+            self.scenario_short_cli()
+            self.scenario_multi()
+            self.scenario_rpc_server()
+            self.stop_all()
             self.scenario_trials(self.args.trials)
         finally:
             self.stop_all()

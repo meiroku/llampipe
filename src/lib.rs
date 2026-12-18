@@ -13,7 +13,9 @@ pub mod endpoint;
 pub mod frame;
 pub mod handshake;
 pub mod p2p;
+pub mod plan;
 pub mod relay;
+pub mod rpcserver;
 pub mod server;
 pub mod worker;
 

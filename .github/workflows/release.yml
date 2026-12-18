@@ -1,7 +1,7 @@
 name: Release
 
 # Builds the portable Windows EXE and publishes it as a GitHub Release.
-# Either push a tag such as v0.1.0 (v0.1.0-rc.1 = pre-release), or run this
+# Either push a tag such as v0.2.0 (v0.2.0-rc.1 = pre-release), or run this
 # workflow from the Actions tab ("Run workflow") and enter the tag to create;
 # the tag is then created on the commit the workflow runs on.
 on:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create, e.g. v0.1.0-rc.1 (a '-' makes it a pre-release)"
+        description: "Release tag to create, e.g. v0.2.0-rc.1 (a '-' makes it a pre-release)"
         required: true
 
 permissions:
@@ -69,6 +69,7 @@ jobs:
           Windows 10/11 x64 用のポータブルな単一 EXE です。インストール不要で、通常ユーザーのまま実行できます（VC++ Redistributable も不要）。
 
           - ``llampipe.exe`` を MAIN PC と GPU Worker PC の両方にコピーして使います。使い方は README を参照してください。
+          - 変更点は CHANGELOG.md を参照してください。
           - SHA256: ``$hash``
 
           ビルド: commit ${{ github.sha }}（GitHub Actions ``windows-latest``、MSVC、``+crt-static``）。

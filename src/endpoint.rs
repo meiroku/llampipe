@@ -1,8 +1,9 @@
 //! IPv4 `IP:PORT` parsing and validation (specification §5.3).
 //!
-//! llampipe 0.1.0 accepts numeric IPv4 endpoints only. IPv6 literals, host
+//! llampipe accepts numeric IPv4 endpoints only. IPv6 literals, host
 //! names and DNS names are rejected before any network activity starts.
 
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 const EXAMPLE: &str = "expected IPv4:PORT, e.g. 10.34.47.48:52001";
@@ -53,18 +54,67 @@ pub fn parse_ipv4_endpoint(input: &str) -> Result<SocketAddrV4, String> {
 /// address. `0.0.0.0`, broadcast and multicast addresses are rejected.
 pub fn parse_p2p_endpoint(input: &str) -> Result<SocketAddrV4, String> {
     let ep = parse_ipv4_endpoint(input)?;
-    let ip = ep.ip();
+    check_p2p_ip(*ep.ip(), &ep.to_string())?;
+    Ok(ep)
+}
+
+fn check_p2p_ip(ip: Ipv4Addr, shown: &str) -> Result<(), String> {
     if ip.is_unspecified() {
         return Err(format!(
-            "invalid IPv4 endpoint '{ep}': 0.0.0.0 is not allowed, specify the concrete IPv4 address of a network adapter"
+            "invalid IPv4 endpoint '{shown}': 0.0.0.0 is not allowed, specify the concrete IPv4 address of a network adapter"
         ));
     }
     if ip.is_broadcast() || ip.is_multicast() {
         return Err(format!(
-            "invalid IPv4 endpoint '{ep}': broadcast/multicast addresses are not allowed"
+            "invalid IPv4 endpoint '{shown}': broadcast/multicast addresses are not allowed"
         ));
     }
-    Ok(ep)
+    Ok(())
+}
+
+/// A P2P address with an optional port: `IP` or `IP:PORT` (llampipe 0.2.0
+/// short form). A missing port is derived by [`crate::plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostSpec {
+    pub ip: Ipv4Addr,
+    pub port: Option<u16>,
+}
+
+impl fmt::Display for HostSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.port {
+            Some(p) => write!(f, "{}:{p}", self.ip),
+            None => write!(f, "{}", self.ip),
+        }
+    }
+}
+
+impl From<SocketAddrV4> for HostSpec {
+    fn from(ep: SocketAddrV4) -> Self {
+        HostSpec {
+            ip: *ep.ip(),
+            port: Some(ep.port()),
+        }
+    }
+}
+
+/// Parses `IP` or `IP:PORT` with the same rules as [`parse_p2p_endpoint`].
+pub fn parse_p2p_host(input: &str) -> Result<HostSpec, String> {
+    let s = input.trim();
+    if s.contains(':') || s.starts_with('[') {
+        return parse_p2p_endpoint(s).map(HostSpec::from);
+    }
+    let ip: Ipv4Addr = s.parse().map_err(|_| {
+        if s.is_empty() {
+            "invalid IPv4 address '': expected IPv4 or IPv4:PORT, e.g. 10.34.47.55".to_string()
+        } else if s.chars().any(|c| c.is_ascii_alphabetic()) {
+            format!("invalid IPv4 address '{s}': host names are not accepted, use a numeric IPv4 address")
+        } else {
+            format!("invalid IPv4 address '{s}': expected IPv4 or IPv4:PORT, e.g. 10.34.47.55")
+        }
+    })?;
+    check_p2p_ip(ip, s)?;
+    Ok(HostSpec { ip, port: None })
 }
 
 /// Parses a local endpoint (`server --listen` / `worker --target`), which
@@ -153,5 +203,31 @@ mod tests {
         assert!(err.contains("loopback"), "{err}");
         assert!(parse_loopback_endpoint("0.0.0.0:50050").is_err());
         assert!(parse_loopback_endpoint("[::1]:50050").is_err());
+    }
+
+    #[test]
+    fn host_spec_accepts_ip_with_or_without_port() {
+        let h = parse_p2p_host("10.34.47.55").unwrap();
+        assert_eq!(h.ip, Ipv4Addr::new(10, 34, 47, 55));
+        assert_eq!(h.port, None);
+        assert_eq!(h.to_string(), "10.34.47.55");
+        let h = parse_p2p_host("10.34.47.55:51002").unwrap();
+        assert_eq!(h.port, Some(51002));
+        assert_eq!(h.to_string(), "10.34.47.55:51002");
+        for bad in [
+            "",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "10.34.47",
+            "host",
+            "[::1]",
+            "10.0.0.1:",
+            "10.0.0.1:0",
+        ] {
+            assert!(parse_p2p_host(bad).is_err(), "{bad}");
+        }
+        assert!(parse_p2p_host("pc1").unwrap_err().contains("host names"));
+        assert!(parse_p2p_host("::1").unwrap_err().contains("IPv6"));
     }
 }

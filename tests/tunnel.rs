@@ -396,3 +396,98 @@ async fn worker_answers_open_with_open_err_code() {
         r = timeout(LIMIT, body) => r.unwrap(),
     }
 }
+
+/// Echo service that first sends `hello`, to tell targets apart.
+async fn greeting_echo_target(hello: u8) -> SocketAddrV4 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = v4(listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                w.write_all(&[hello]).await.unwrap();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+                let _ = w.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// Polls all futures on the current task until one finishes.
+async fn race_all<T>(mut futs: Vec<std::pin::Pin<Box<dyn Future<Output = T> + '_>>>) -> T {
+    std::future::poll_fn(move |cx| {
+        for f in futs.iter_mut() {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(cx) {
+                return std::task::Poll::Ready(v);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+#[tokio::test]
+async fn one_server_process_serves_several_workers() {
+    const N: usize = 3;
+    let mut upstreams = Vec::new();
+    let mut workers: Vec<std::pin::Pin<Box<dyn Future<Output = std::convert::Infallible>>>> =
+        Vec::new();
+    let mut links = Vec::new();
+    let mut frontends = Vec::new();
+    for i in 0..N {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        frontends.push(listener.local_addr().unwrap());
+        let (to_server, mut server_rx) = mpsc::unbounded_channel::<TcpStream>();
+        let (to_worker, mut worker_rx) = mpsc::unbounded_channel::<TcpStream>();
+        links.push((to_server, to_worker));
+        upstreams.push(server::Upstream {
+            listener,
+            tag: format!("w{i}"),
+            connect: async move || server_rx.recv().await.expect("server link"),
+        });
+        let target = greeting_echo_target(b'A' + i as u8).await;
+        workers.push(Box::pin(worker::serve(target, RETRY, async move || {
+            worker_rx.recv().await.expect("worker link")
+        })));
+    }
+    let link = async |i: usize| {
+        let (a, b, kill) = tcp_pair().await;
+        links[i].0.send(a).unwrap();
+        links[i].1.send(b).unwrap();
+        kill
+    };
+    let session = async |i: usize, seed: u32| {
+        let data = pattern(200_000, seed);
+        let got = roundtrip(TcpStream::connect(frontends[i]).await.unwrap(), &data).await;
+        assert_eq!(
+            got[0],
+            b'A' + i as u8,
+            "frontend {i} reached the wrong worker"
+        );
+        assert!(got[1..] == data[..], "frontend {i}: data corrupted");
+    };
+    let body = async {
+        let mut kills = Vec::new();
+        for i in 0..N {
+            kills.push(link(i).await);
+        }
+        // All frontends work at the same time, each to its own worker.
+        let all = async {
+            tokio::join!(session(0, 1), session(1, 2), session(2, 3));
+        };
+        all.await;
+        // Losing one worker does not disturb the others.
+        kills[1].kill();
+        session(0, 4).await;
+        session(2, 5).await;
+        kills[1] = link(1).await;
+        session(1, 6).await;
+    };
+    workers.push(Box::pin(server::serve_many(upstreams, RETRY)));
+    tokio::select! {
+        _ = race_all(workers) => unreachable!("a tunnel returned"),
+        r = timeout(LIMIT, body) => r.expect("test timed out"),
+    }
+}

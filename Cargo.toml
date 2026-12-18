@@ -1,6 +1,6 @@
 [package]
 name = "llampipe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Small TCP tunnel for llama.cpp ggml-rpc-server using TCP simultaneous open (no relay)"
@@ -14,7 +14,7 @@ publish = false
 # only for SO_LINGER, TCP keepalive tuning and SO_EXCLUSIVEADDRUSE.
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 socket2 = { version = "0.6.7", features = ["all"] }
-tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "io-util", "time", "macros", "signal", "sync"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "io-util", "time", "macros", "signal", "sync", "process"] }
 
 [profile.release]
 opt-level = 3

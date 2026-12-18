@@ -6,7 +6,9 @@
 //!    directions, close the RPC connection.
 //! 3. On P2P loss go back to 1.
 //!
-//! The worker never starts `ggml-rpc-server` itself.
+//! With `--rpc-server` (0.2.0) the worker also starts and supervises
+//! `ggml-rpc-server` on the target (see [`crate::rpcserver`]); otherwise it
+//! expects one to be running already.
 
 use std::convert::Infallible;
 use std::io;
@@ -15,25 +17,50 @@ use std::time::Duration;
 
 use tokio::net::TcpStream;
 
-use crate::cli::WorkerArgs;
 use crate::frame::{Frame, open_err};
 use crate::handshake::Role;
 use crate::p2p::{self, P2pConfig};
+use crate::plan::WorkerPlan;
 use crate::relay::{TcpTunnel, TunnelError, run_session};
+use crate::rpcserver::{self, RpcServerSpec};
 
 /// Time allowed to connect to the RPC target. Shorter than the server's
 /// OPEN timeout so that OPEN_ERR always arrives in time.
 pub const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
 
-/// Entry point of `llampipe worker`. Never returns in normal operation.
-pub async fn run(args: WorkerArgs) -> Result<Infallible, String> {
-    let cfg = P2pConfig::new(args.bind, args.peer, args.retry());
+/// Entry point of `llampipe worker`. Returns only on a fatal error.
+/// `rpc` is the resolved `--rpc-server` program, if requested.
+pub async fn run(plan: WorkerPlan, rpc: Option<RpcServerSpec>) -> Result<Infallible, String> {
+    let cfg = P2pConfig::new(plan.bind, plan.peer, plan.retry);
     let connect = async || p2p::connect_loop(&cfg).await;
-    match serve(args.target, args.retry(), connect).await {}
+    let Some(rpc) = rpc else {
+        match serve(plan.target, plan.retry, connect).await {}
+    };
+    let tunnel = serve_with(plan.target, plan.retry, connect, true);
+    let supervisor = rpcserver::supervise(rpc);
+    tokio::select! {
+        never = tunnel => match never {},
+        fatal = supervisor => fatal,
+    }
 }
 
 /// Runs the worker forever. `connect` yields connected P2P streams.
-pub async fn serve<C>(target: SocketAddrV4, retry: Duration, mut connect: C) -> Infallible
+pub async fn serve<C>(target: SocketAddrV4, retry: Duration, connect: C) -> Infallible
+where
+    C: AsyncFnMut() -> TcpStream,
+{
+    serve_with(target, retry, connect, false).await
+}
+
+/// [`serve`]; `supervised` means llampipe itself runs the RPC server, which
+/// may be (re)starting: refused target connections are then retried for up
+/// to [`TARGET_CONNECT_TIMEOUT`].
+async fn serve_with<C>(
+    target: SocketAddrV4,
+    retry: Duration,
+    mut connect: C,
+    supervised: bool,
+) -> Infallible
 where
     C: AsyncFnMut() -> TcpStream,
 {
@@ -44,20 +71,25 @@ where
             .map_or_else(|_| "peer".to_string(), |a| a.to_string());
         ready!("{peer} <-> {target} (waiting for OPEN)");
         let mut tunnel = TcpTunnel::from_stream(stream);
-        let err = serve_tunnel(target, &mut tunnel).await;
+        let err = serve_tunnel(target, &mut tunnel, supervised).await;
         warn!("P2P connection lost: {err}; reconnecting");
         drop(tunnel);
         tokio::time::sleep(retry).await;
     }
 }
 
-async fn connect_target(target: SocketAddrV4) -> Result<TcpStream, (u8, String)> {
-    match tokio::time::timeout(
-        TARGET_CONNECT_TIMEOUT,
-        TcpStream::connect(SocketAddr::V4(target)),
-    )
-    .await
-    {
+async fn connect_target(target: SocketAddrV4, supervised: bool) -> Result<TcpStream, (u8, String)> {
+    let attempt = async {
+        loop {
+            match TcpStream::connect(SocketAddr::V4(target)).await {
+                Err(e) if supervised && e.kind() == io::ErrorKind::ConnectionRefused => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                other => return other,
+            }
+        }
+    };
+    match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, attempt).await {
         Ok(Ok(s)) => Ok(s),
         Ok(Err(e)) => {
             let code = if e.kind() == io::ErrorKind::ConnectionRefused {
@@ -67,6 +99,13 @@ async fn connect_target(target: SocketAddrV4) -> Result<TcpStream, (u8, String)>
             };
             Err((code, e.to_string()))
         }
+        Err(_) if supervised => Err((
+            open_err::REFUSED,
+            format!(
+                "not accepting connections within {} ms",
+                TARGET_CONNECT_TIMEOUT.as_millis()
+            ),
+        )),
         Err(_) => Err((
             open_err::TIMEOUT,
             format!(
@@ -78,7 +117,11 @@ async fn connect_target(target: SocketAddrV4) -> Result<TcpStream, (u8, String)>
 }
 
 /// Handles OPEN requests over one P2P connection until it fails.
-async fn serve_tunnel(target: SocketAddrV4, tunnel: &mut TcpTunnel) -> TunnelError {
+async fn serve_tunnel(
+    target: SocketAddrV4,
+    tunnel: &mut TcpTunnel,
+    supervised: bool,
+) -> TunnelError {
     loop {
         match tunnel.next_frame().await {
             Ok(Frame::Open) => {}
@@ -91,13 +134,21 @@ async fn serve_tunnel(target: SocketAddrV4, tunnel: &mut TcpTunnel) -> TunnelErr
             Err(e) => return e,
         }
         debug!("OPEN received; connecting to RPC target {target}");
-        match connect_target(target).await {
+        match connect_target(target, supervised).await {
             Err((code, reason)) => {
-                error!(
-                    "worker RPC target unavailable: {target}: {reason}. \
-                     Start ggml-rpc-server first (e.g. ggml-rpc-server -H 127.0.0.1 -p {})",
-                    target.port()
-                );
+                if supervised {
+                    error!(
+                        "worker RPC target unavailable: {target}: {reason}. \
+                         ggml-rpc-server (started by llampipe) is not running; see the [RPC] lines"
+                    );
+                } else {
+                    error!(
+                        "worker RPC target unavailable: {target}: {reason}. \
+                         Start ggml-rpc-server first (e.g. ggml-rpc-server -H 127.0.0.1 -p {}) \
+                         or let llampipe start it with --rpc-server",
+                        target.port()
+                    );
+                }
                 if let Err(e) = tunnel.writer.send_open_err(code).await {
                     return TunnelError::Write(e);
                 }
