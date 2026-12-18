@@ -13,8 +13,9 @@
      forever. The DLLs ggml-rpc-server.exe imports are listed (dumpbin).
   2. "llama.cpp folder": llampipe.exe copied into the release folder,
      `llampipe worker 127.0.0.1 --rpc-server` + `llampipe server 127.0.0.1`
-     (0.2.0 short form). llama.cpp lists the RPC device and generates text
-     through the tunnel.
+     (0.2.0 short form). llama.cpp lists the RPC device, llama-completion
+     loads the model onto it and generates, llama-bench measures prompt
+     processing and generation on it.
   3. ggml-rpc-server.exe is killed: llampipe restarts it and generation
      works again.
   4. llampipe itself is force-killed (TerminateProcess, as from Task
@@ -89,14 +90,51 @@ function Invoke-Llama([string]$name, [string[]]$arguments) {
     return @{ Code = $p.ExitCode; Out = (Get-Content (Join-Path $logDir "$name.out.log") -Raw); All = (Get-Log $name) }
 }
 
+# Bytes relayed by the worker since the log had $since characters.
+function Get-Relayed([int]$since) {
+    $log = (Get-Log "worker")
+    $log = $log.Substring([Math]::Min($since, $log.Length))
+    $to = 0; $from = 0; $n = 0
+    foreach ($m in [regex]::Matches($log, "session closed \((\d+) bytes to MAIN, (\d+) bytes from MAIN")) {
+        $to += [long]$m.Groups[1].Value; $from += [long]$m.Groups[2].Value; $n++
+    }
+    return @{ To = $to; From = $from; Sessions = $n }
+}
+
+# Runs llama-completion through the tunnel. The model weights are uploaded
+# to the RPC server, so at least the model size must cross the tunnel.
+# (llama.cpp prints the generated text through an asynchronous logger that
+# is not always flushed on Windows when output is redirected, so the text
+# itself is reported when present but not required.)
 function Invoke-Generation([string]$name) {
+    $since = (Get-Log "worker").Length
     $r = Invoke-Llama $name @("-m", "`"$Model`"", "--rpc", "127.0.0.1:50050", "-ngl", "99", "-n", "32",
         "-p", "`"Once upon a time`"", "-no-cnv", "-s", "1", "--temp", "0")
-    $text = ("" + $r.Out).Trim()
-    if ($r.Code -ne 0 -or $text.Length -le "Once upon a time".Length) {
-        throw "$name failed (exit $($r.Code)): $text"
+    Start-Sleep -Milliseconds 500
+    $rel = Get-Relayed $since
+    $size = (Get-Item $Model).Length
+    $text = ("" + $r.Out).Trim().Replace("`n", " ")
+    if ($r.Code -ne 0 -or $rel.From -lt $size -or $rel.To -eq 0) {
+        throw "$name failed (exit $($r.Code), $($rel.Sessions) sessions, $($rel.From) bytes to the worker, model $size bytes): $text"
     }
-    return $text.Replace("`n", " ")
+    if (-not $text) { $text = "(text not captured)" }
+    return "exit 0, $($rel.Sessions) RPC sessions, $($rel.From) bytes MAIN->worker (model $size), $($rel.To) bytes back; output: $($text.Substring(0, [Math]::Min(60, $text.Length)))"
+}
+
+function Invoke-Bench {
+    $bench = Join-Path $LlamaDir "llama-bench.exe"
+    if (-not (Test-Path $bench)) { Write-Host "[INFO] no llama-bench.exe; skipped"; return }
+    $p = Start-Logged "bench" $bench @("-m", "`"$Model`"", "--rpc", "127.0.0.1:50050", "-ngl", "99",
+        "-p", "32", "-n", "16", "-r", "1", "-o", "md") $LlamaDir
+    if (-not $p.WaitForExit(300000)) { throw "llama-bench did not finish" }
+    $p.WaitForExit()
+    $out = Get-Content (Join-Path $logDir "bench.out.log") -Raw
+    $rows = @($out -split "`n" | Where-Object { $_ -match "^\|.*\| *(pp32|tg16) *\|" })
+    if ($p.ExitCode -ne 0 -or $rows.Count -lt 2 -or $out -notmatch "RPC") {
+        throw "llama-bench through the tunnel failed (exit $($p.ExitCode)):`n$out`n$(Get-Log 'bench')"
+    }
+    Pass "llama-bench through the tunnel (prompt processing and generation on the RPC device):"
+    $out -split "`n" | Where-Object { $_ -match "^\|" } | ForEach-Object { Write-Host "       $_" }
 }
 
 try {
@@ -140,15 +178,14 @@ try {
     if (-not $dev -or $dev -notmatch "127\.0\.0\.1:50050") { throw "RPC device not listed:`n$($r.All)" }
     Pass "llama.cpp --list-devices through the tunnel: $($dev.Trim())"
 
-    $text = Invoke-Generation "generate-1"
-    Pass "llama.cpp generation through llampipe + ggml-rpc-server: '$($text.Substring(0, [Math]::Min(60, $text.Length)))'"
+    Pass ("llama-completion through llampipe + ggml-rpc-server: " + (Invoke-Generation "generate-1"))
+    Invoke-Bench
 
     # ---- 3. ggml-rpc-server killed -> restarted ---------------------------
     Get-Process -Name "ggml-rpc-server" | Stop-Process -Force
     if (-not (Wait-Pattern "worker" "ggml-rpc-server exited")) { throw "exit not noticed" }
     if (-not (Wait-Pattern "worker" "\[RPC\].*endpoint" 2)) { throw "ggml-rpc-server was not restarted" }
-    $text = Invoke-Generation "generate-2"
-    Pass "ggml-rpc-server killed -> restarted by llampipe; generation works again"
+    Pass ("ggml-rpc-server killed -> restarted by llampipe; generation works again: " + (Invoke-Generation "generate-2"))
 
     # ---- 4. llampipe force-killed -> ggml-rpc-server ends too (job object) -
     Stop-Process -Id $worker.Id -Force

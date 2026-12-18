@@ -183,9 +183,10 @@ pub struct ExitReport {
 
 const HINT_DLL_NOT_FOUND: &str = "a DLL needed by ggml-rpc-server was not found (STATUS_DLL_NOT_FOUND). \
      ggml-rpc-server.exe does not run alone: keep it in its llama.cpp folder together with the DLLs \
-     of the same release (ggml.dll, ggml-base.dll, ggml-cpu*.dll, ggml-rpc.dll, ...; CUDA builds also \
+     of the same release (ggml.dll, ggml-base.dll, ggml-cpu-*.dll, ggml-rpc.dll, ...; CUDA builds also \
      need the cudart/cublas DLLs from the cudart zip) and put llampipe.exe there, or point \
-     --rpc-server=PATH at that folder";
+     --rpc-server=PATH at that folder. llama.cpp builds also need the Microsoft Visual C++ \
+     Redistributable (VCRUNTIME140.dll, MSVCP140.dll)";
 
 /// Interprets an exit code of ggml-rpc-server.
 pub fn describe_code(code: i32) -> ExitReport {
