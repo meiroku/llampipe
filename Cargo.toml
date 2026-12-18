@@ -1,0 +1,9 @@
+[package]
+name = "llampipe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+socket2 = { version = "0.6.7", features = ["all"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "io-util", "time", "macros", "signal", "sync"] }
