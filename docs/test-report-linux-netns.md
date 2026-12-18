@@ -48,3 +48,12 @@
 - 「port conflict」では、別のソケットが P2P ポートを bind している間は `local bind failed: address already in use` を表示して再試行を続け（ポートの横取りはしない）、解放後に接続しました。
 - 過去の試行では、Ctrl+C 試験の直後に連続して行った「server first」の起動で READY まで 5.5 秒かかったことがあります。同じ namespace で直前に行った断線試験の conntrack 状態が残っていたためと考えられます（新しい namespace では毎回 0.6 秒以内）。llampipe 側は再試行で自動的に回復しています。
 - Firewall の無い Linux loopback では、まだ接続を試行していない側の OS が即座に RST を返すため、Simultaneous Open は両プロセスをほぼ同時に起動したときしか成立しません。この構成で試験しているのはそのためです。
+
+## 参考: Windows（GitHub Actions `windows-latest`）での smoke test
+
+`scripts/windows-smoke.ps1` を実際の Windows 上で実行し、Windows の TCP スタックでも Simultaneous Open が成立することを確認しました（1台・loopback、実機ペアの代わりではありません）。
+
+- worker を先に起動し、3 秒後に server を起動 → server 起動から 0.3 秒で両端 `[READY]`（worker 側ログ: `P2P connected ... after 2 attempt(s), 3.0 s`）
+- 1 B / 1000 B / 1 MiB / 8 MiB の echo 転送がすべて一致し、すべて同じ P2P 接続で処理
+- `cargo test`（unit 38、CLI 6、integration 9）合格。`dumpbin /dependents` の結果は `ws2_32.dll`、`kernel32.dll`、`api-ms-win-core-synch-l1-2-0.dll`、`ntdll.dll`、`bcryptprimitives.dll` のみ
+

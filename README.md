@@ -26,7 +26,7 @@ llampipe server  <===== direct TCP =====>  (bind 10.34.47.55:51001)
 | Unit / Integration test（Linux） | 合格 |
 | 2つのnetwork namespaceとステートフルFirewallによる模擬E2E（実際の llama.cpp RPC を含む） | 合格 |
 | Windows x64 単一EXE（MSVC、`+crt-static`、Windowsシステム DLL のみに依存） | ビルド確認済み |
-| Windows 上の test / smoke test | GitHub Actions（`windows-latest`）で実行 |
+| Windows 上の test / smoke test | 合格（GitHub Actions `windows-latest`: 全テスト、`dumpbin` による依存DLL検査、loopback 上の Simultaneous Open（片側を3秒遅れて起動）とデータ転送） |
 | **指定実機ペア（10.34.47.48 ⇔ 10.34.47.55）でのE2E** | **未実施。[docs/E2E.md](docs/E2E.md) の手順で実施が必要** |
 
 仕様 §14.3 のとおり、実機E2Eを通過するまでは「動作確認済み」とはしません。
