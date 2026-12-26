@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 
@@ -27,7 +28,96 @@ public static class Server
         var tasks = plan.Tunnels.Select((t, i) =>
             RunTunnel(t, plan.Retry, plan.Tunnels.Count > 1 ? $"[{t.Peer.Address}] " : "", ct))
             .ToArray();
+
+        // If --model is specified, auto-launch llama-cli once the first tunnel is ready.
+        if (plan.ModelPath != null && plan.Tunnels.Count > 0)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+                    await LaunchLlamaCli(plan, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception e)
+                {
+                    Log.Error($"llama-cli auto-launch failed: {e.Message}");
+                }
+            }, ct);
+        }
+
         await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    /// Finds llama-cli.exe (or llama-completion.exe) and launches it with the model.
+    private static async Task LaunchLlamaCli(ServerPlan plan, CancellationToken ct)
+    {
+        var modelPath = plan.ModelPath!;
+        var listen = plan.Tunnels[0].Listen;
+
+        // Find llama-cli next to llampipe.exe or in the llama.cpp cache.
+        var cliPath = FindLlamaCli();
+        if (cliPath == null)
+        {
+            Log.Info("llama-cli not found; downloading llama.cpp for MAIN PC");
+            using var http = new HttpClient();
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("llampipe");
+            var rpcPath = await LlamaCpp.EnsureLlamaCpp(http, ct).ConfigureAwait(false);
+            cliPath = FindLlamaCliInDirectory(Path.GetDirectoryName(rpcPath)!);
+        }
+
+        if (cliPath == null)
+        {
+            Log.Error("llama-cli.exe not found. Please install llama.cpp or place llama-cli.exe next to llampipe.exe.");
+            return;
+        }
+
+        Log.Info($"starting llama-cli: {cliPath}");
+        var psi = new ProcessStartInfo
+        {
+            FileName = cliPath,
+            WorkingDirectory = Path.GetDirectoryName(cliPath) ?? "",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = false,
+        };
+        psi.ArgumentList.Add("-m");
+        psi.ArgumentList.Add(modelPath);
+        psi.ArgumentList.Add("--rpc");
+        psi.ArgumentList.Add($"{listen.Address}:{listen.Port}");
+        psi.ArgumentList.Add("-ngl");
+        psi.ArgumentList.Add("99");
+
+        using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        process.OutputDataReceived += (_, e) => { if (e.Data != null) Log.Child("LLAMA", e.Data); };
+        process.ErrorDataReceived += (_, e) => { if (e.Data != null) Log.Child("LLAMA", e.Data); };
+        process.Start();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        ct.Register(() => { try { process.Kill(entireProcessTree: true); } catch { } });
+        await process.WaitForExitAsync(ct).ConfigureAwait(false);
+        Log.Info($"llama-cli exited with code {process.ExitCode}");
+    }
+
+    private static string? FindLlamaCli()
+    {
+        var dir = AppContext.BaseDirectory;
+        return FindLlamaCliInDirectory(dir);
+    }
+
+    private static string? FindLlamaCliInDirectory(string dir)
+    {
+        var suffix = OperatingSystem.IsWindows() ? ".exe" : "";
+        foreach (var name in new[] { "llama-cli", "llama-completion" })
+        {
+            var candidate = Path.Combine(dir, name + suffix);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        return null;
     }
 
     private static async Task RunTunnel(ServerTunnel tunnel, TimeSpan retry, string tag, CancellationToken ct)
