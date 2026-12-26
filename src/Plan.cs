@@ -102,7 +102,9 @@ public static class PlanBuilder
         var plan = new ServerPlan
         {
             Retry = TimeSpan.FromMilliseconds(cli.RetryMs),
-            ModelPath = cli.ModelPath,
+            ModelPath = cli.ModelPath != null
+                ? Environment.ExpandEnvironmentVariables(cli.ModelPath)
+                : null,
         };
         var seenPeers = new HashSet<IPEndPoint>();
         var seenBinds = new HashSet<IPEndPoint>();
