@@ -168,18 +168,43 @@ public static class Server
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            using var localClient = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+
+            // Race: wait for a local client OR a P2P frame/close while idle.
+            // FrameReader is cancel-safe: partial reads stay in its buffer.
+            using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var raceCt = raceCts.Token;
+            var acceptTask = listener.AcceptTcpClientAsync(raceCt).AsTask();
+            var frameTask = tunnel.NextFrame(raceCt);
+
+            var completed = await Task.WhenAny(acceptTask, frameTask).ConfigureAwait(false);
+            raceCts.Cancel();
+
+            if (completed == frameTask)
+            {
+                // P2P sent a frame or closed while idle — both are errors.
+                try
+                {
+                    var (type, _, _) = await frameTask.ConfigureAwait(false);
+                    throw new InvalidDataException($"unexpected frame 0x{type:X2} while idle");
+                }
+                catch (OperationCanceledException)
+                {
+                    throw new EndOfStreamException("P2P connection closed while idle");
+                }
+            }
+
+            using var localClient = await acceptTask.ConfigureAwait(false);
             Log.Info($"{tag}local client connected ({localClient.Client.RemoteEndPoint})");
             var localStream = localClient.GetStream();
 
             await tunnel.SendOpen().ConfigureAwait(false);
-            var (frameType, framePayload) = await tunnel.NextFrame(ct).ConfigureAwait(false);
+            var (frameType, offset, len) = await tunnel.NextFrame(ct).ConfigureAwait(false);
             switch (frameType)
             {
                 case Frames.OpenOk:
                     break;
                 case Frames.OpenErr:
-                    var code = framePayload.Length > 0 ? framePayload[0] : Frames.ErrOther;
+                    var code = len > 0 ? tunnel.ReadBuffer[offset] : Frames.ErrOther;
                     Log.Error($"{tag}worker refused OPEN (code {code})");
                     continue;
                 default:

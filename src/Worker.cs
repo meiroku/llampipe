@@ -64,7 +64,7 @@ public static class Worker
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            var (frameType, _) = await tunnel.NextFrame(ct).ConfigureAwait(false);
+            var (frameType, _, _) = await tunnel.NextFrame(ct).ConfigureAwait(false);
             if (frameType != Frames.Open)
                 throw new InvalidDataException($"unexpected frame 0x{frameType:X2} while idle");
 

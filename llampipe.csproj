@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>llampipe</AssemblyName>
     <RootNamespace>Llampipe</RootNamespace>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <InvariantGlobalization>true</InvariantGlobalization>
     <PublishAot>true</PublishAot>

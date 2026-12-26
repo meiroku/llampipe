@@ -28,7 +28,7 @@ public sealed class Cli
     public bool RpcServerFlag { get; private set; }
     public List<string> RpcArgs { get; } = new();
 
-    public static string Version => "0.3.0";
+    public static string Version => "0.4.0";
 
     public static void PrintHelp()
     {

@@ -1,5 +1,4 @@
 using System.Net.Sockets;
-using System.Text;
 
 namespace Llampipe;
 
@@ -62,6 +61,13 @@ public static class Handshake
 }
 
 /// Frame protocol: 5-byte header (type + BE u32 length) + payload.
+///
+/// Frame types:
+///   0x01 OPEN     server -> worker, no payload
+///   0x02 OPEN_OK  worker -> server, no payload
+///   0x03 OPEN_ERR worker -> server, 1-byte code
+///   0x10 DATA     both, 1..=65536 bytes
+///   0x11 FIN      both, no payload
 public static class Frames
 {
     public const byte Open = 0x01;
@@ -70,42 +76,105 @@ public static class Frames
     public const byte Data = 0x10;
     public const byte Fin = 0x11;
 
+    public const int HeaderLen = 5;
     public const int MaxPayload = 65536;
+    public const int FrameBufLen = HeaderLen + MaxPayload;
 
     public const byte ErrRefused = 0x01;
     public const byte ErrTimeout = 0x02;
     public const byte ErrOther = 0x03;
 
-    public static async Task SendFrame(NetworkStream stream, byte type, byte[]? payload, CancellationToken ct)
+    public static void EncodeHeader(Span<byte> header, byte type, int len)
     {
-        var len = payload?.Length ?? 0;
-        if (len > MaxPayload)
-            throw new ArgumentException($"payload too large: {len}");
-        var header = new byte[5];
         header[0] = type;
         header[1] = (byte)(len >> 24);
         header[2] = (byte)(len >> 16);
         header[3] = (byte)(len >> 8);
         header[4] = (byte)len;
-        await stream.WriteAsync(header, ct).ConfigureAwait(false);
-        if (payload != null && payload.Length > 0)
-            await stream.WriteAsync(payload, ct).ConfigureAwait(false);
     }
 
-    public static async Task<(byte type, byte[] payload)> RecvFrame(NetworkStream stream, CancellationToken ct)
+    public static (byte type, int len) DecodeHeader(ReadOnlySpan<byte> header)
     {
-        var header = new byte[5];
-        await Handshake.ReadExact(stream, header, ct).ConfigureAwait(false);
         var type = header[0];
         var len = (header[1] << 24) | (header[2] << 16) | (header[3] << 8) | header[4];
-        if (len < 0 || len > MaxPayload)
-            throw new InvalidDataException($"invalid frame length {len}");
-        if (type is not (Open or OpenOk or OpenErr or Data or Fin))
-            throw new InvalidDataException($"unknown frame type 0x{type:X2}");
-        var payload = new byte[len];
-        if (len > 0)
-            await Handshake.ReadExact(stream, payload, ct).ConfigureAwait(false);
-        return (type, payload);
+        return (type, len);
+    }
+
+    public static void ValidateHeader(byte type, int len)
+    {
+        var ok = type switch
+        {
+            Open or OpenOk or Fin => len == 0,
+            OpenErr => len == 1,
+            Data => len is >= 1 and <= MaxPayload,
+            _ => throw new InvalidDataException($"unknown frame type 0x{type:X2}"),
+        };
+        if (!ok)
+            throw new InvalidDataException($"invalid frame: type 0x{type:X2} with payload length {len}");
+    }
+}
+
+/// A buffered frame reader over the P2P stream. Reuses a fixed 64 KiB
+/// buffer for all frames, like the Rust FrameReader.
+///
+/// ReadFrame returns (type, payloadOffset, payloadLen). The payload bytes
+/// are at buffer[payloadOffset .. payloadOffset+payloadLen] in the internal
+/// buffer. They remain valid until the next ReadFrame call.
+public sealed class FrameReader
+{
+    private readonly NetworkStream _stream;
+    private readonly byte[] _buf = new byte[Frames.FrameBufLen];
+    private int _start;
+    private int _end;
+
+    public FrameReader(NetworkStream stream)
+    {
+        _stream = stream;
+    }
+
+    public byte[] Buffer => _buf;
+
+    /// Reads the next frame. Returns (type, payloadOffset, payloadLen).
+    /// Payload is at Buffer[payloadOffset .. payloadOffset+payloadLen].
+    public async Task<(byte type, int payloadOffset, int payloadLen)> ReadFrame(CancellationToken ct)
+    {
+        while (true)
+        {
+            var avail = _end - _start;
+            if (avail >= Frames.HeaderLen)
+            {
+                var (type, len) = Frames.DecodeHeader(_buf.AsSpan(_start, Frames.HeaderLen));
+                Frames.ValidateHeader(type, len);
+                if (avail >= Frames.HeaderLen + len)
+                {
+                    var payloadStart = _start + Frames.HeaderLen;
+                    _start = payloadStart + len;
+                    return (type, payloadStart, len);
+                }
+            }
+
+            // Need more bytes. Compact the buffer if full.
+            if (_start == _end)
+            {
+                _start = 0;
+                _end = 0;
+            }
+            else if (_end == _buf.Length)
+            {
+                System.Buffer.BlockCopy(_buf, _start, _buf, 0, _end - _start);
+                _end -= _start;
+                _start = 0;
+            }
+
+            var n = await _stream.ReadAsync(_buf.AsMemory(_end), ct).ConfigureAwait(false);
+            if (n == 0)
+            {
+                if (avail == 0)
+                    throw new EndOfStreamException("P2P connection closed");
+                throw new InvalidDataException("P2P connection closed in the middle of a frame");
+            }
+            _end += n;
+        }
     }
 }
 
@@ -114,12 +183,15 @@ public sealed class TcpTunnel : IDisposable
 {
     private readonly Socket _socket;
     private readonly NetworkStream _stream;
+    private readonly FrameReader _reader;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly byte[] _writeBuf = new byte[Frames.FrameBufLen];
 
     public TcpTunnel(Socket socket)
     {
         _socket = socket;
         _stream = new NetworkStream(socket, ownsSocket: false);
+        _reader = new FrameReader(_stream);
     }
 
     /// Creates a tunnel from an existing stream (used after HELLO handshake).
@@ -127,28 +199,42 @@ public sealed class TcpTunnel : IDisposable
     {
         _socket = socket;
         _stream = stream;
+        _reader = new FrameReader(stream);
     }
 
     /// The underlying stream, for HELLO handshake before frame exchange.
     public NetworkStream Stream => _stream;
 
-    public async Task<(byte type, byte[] payload)> NextFrame(CancellationToken ct)
+    /// The frame reader's internal buffer. Valid payload is at
+    /// [payloadOffset .. payloadOffset+payloadLen] after NextFrame.
+    public byte[] ReadBuffer => _reader.Buffer;
+
+    /// Reads the next frame. Returns (type, payloadOffset, payloadLen).
+    public Task<(byte type, int payloadOffset, int payloadLen)> NextFrame(CancellationToken ct)
     {
-        return await Frames.RecvFrame(_stream, ct).ConfigureAwait(false);
+        return _reader.ReadFrame(ct);
     }
 
-    public Task SendOpen() => Send(Frames.Open, null, CancellationToken.None);
-    public Task SendOpenOk() => Send(Frames.OpenOk, null, CancellationToken.None);
-    public Task SendOpenErr(byte code) => Send(Frames.OpenErr, new[] { code }, CancellationToken.None);
-    public Task SendData(byte[] data) => Send(Frames.Data, data, CancellationToken.None);
-    public Task SendFin() => Send(Frames.Fin, null, CancellationToken.None);
+    public Task SendOpen() => Send(Frames.Open, null, 0);
+    public Task SendOpenOk() => Send(Frames.OpenOk, null, 0);
+    public Task SendOpenErr(byte code) => Send(Frames.OpenErr, new[] { code }, 1);
+    public Task SendFin() => Send(Frames.Fin, null, 0);
 
-    private async Task Send(byte type, byte[]? payload, CancellationToken ct)
+    /// Sends `len` bytes from `src` as a DATA frame (single write).
+    public Task SendData(byte[] src, int len) => Send(Frames.Data, src, len);
+
+    private async Task Send(byte type, byte[]? payload, int payloadLen)
     {
-        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        await _sendLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            await Frames.SendFrame(_stream, type, payload, ct).ConfigureAwait(false);
+            Frames.EncodeHeader(_writeBuf.AsSpan(0, Frames.HeaderLen), type, payloadLen);
+            if (payload != null && payloadLen > 0 && !ReferenceEquals(payload, _writeBuf))
+            {
+                System.Buffer.BlockCopy(payload, 0, _writeBuf, Frames.HeaderLen, payloadLen);
+            }
+            // Single write: header + payload together.
+            await _stream.WriteAsync(_writeBuf.AsMemory(0, Frames.HeaderLen + payloadLen)).ConfigureAwait(false);
         }
         finally
         {
