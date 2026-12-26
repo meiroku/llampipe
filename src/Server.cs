@@ -21,6 +21,8 @@ public static class Server
         }
         foreach (var note in plan.Notes)
             Log.Info(note);
+        if (plan.ModelPath != null)
+            Log.Info($"model: {plan.ModelPath}");
 
         var tasks = plan.Tunnels.Select((t, i) =>
             RunTunnel(t, plan.Retry, plan.Tunnels.Count > 1 ? $"[{t.Peer.Address}] " : "", ct))

@@ -1,6 +1,6 @@
 name: Release
 
-# Builds the portable Windows EXE and publishes it as a GitHub Release.
+# Builds the Native AOT Windows EXE and publishes it as a GitHub Release.
 # Either push a tag such as v0.3.0 (v0.3.0-rc.1 = pre-release), or run this
 # workflow from the Actions tab ("Run workflow") and enter the tag to create.
 on:
@@ -20,7 +20,7 @@ env:
 
 jobs:
   windows:
-    name: Build and publish llampipe.exe
+    name: Build and publish llampipe.exe (Native AOT)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,12 +32,18 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '11.0.x'
+      - name: Verify Visual Studio C++ tools
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $path = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $path) { Write-Error "Visual Studio C++ tools not found"; exit 1 }
       - name: Restore dependencies
         run: dotnet restore -r win-x64
-      - name: Build and publish
-        run: dotnet publish --configuration Release --self-contained false -r win-x64 --no-restore
+      - name: Publish (Native AOT)
+        run: dotnet publish --configuration Release --self-contained true -r win-x64 --no-restore
 
-      - name: Verify version
+      - name: Verify version and single-file
         shell: pwsh
         run: |
           $exe = "bin\Release\net11.0\win-x64\publish\llampipe.exe"
@@ -45,6 +51,10 @@ jobs:
           $version = ($tag -replace '^v', '') -replace '-.*$', ''
           $out = (& $exe --version).Trim()
           if ($out -ne "llampipe $version") { Write-Error "tag $tag does not match '$out'"; exit 1 }
+          # Verify no DLLs in publish directory
+          $dir = Split-Path $exe -Parent
+          $dlls = Get-ChildItem $dir -Filter "*.dll" -ErrorAction SilentlyContinue
+          if ($dlls) { Write-Error "DLLs found: $dlls"; exit 1 }
 
       - name: Smoke test
         shell: pwsh
@@ -60,20 +70,17 @@ jobs:
           $tag = $env:TAG
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item bin\Release\net11.0\win-x64\publish\llampipe.exe dist\llampipe.exe
-          Copy-Item bin\Release\net11.0\win-x64\publish\llampipe.dll dist\llampipe.dll
-          Copy-Item bin\Release\net11.0\win-x64\publish\llampipe.deps.json dist\
-          Copy-Item bin\Release\net11.0\win-x64\publish\llampipe.runtimeconfig.json dist\
           $hash = (Get-FileHash dist\llampipe.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  llampipe.exe" | Set-Content -Encoding ascii dist\llampipe.exe.sha256
           $notes = @"
-          Windows 10/11 x64 用の llampipe (.NET 11)。
+          Windows 10/11 x64 用の llampipe (.NET 11 Native AOT)。
 
-          - ``llampipe.exe`` + ``llampipe.dll`` + 設定ファイル一式を同じフォルダに置いて使います。
-          - .NET 11 Desktop Runtime が必要です（または自己完結版をビルドしてください）。
+          - 単一の ``llampipe.exe`` のみで動作します（DLL 不要、.NET Runtime 不要）。
+          - 通常ユーザーのまま実行できます（UAC プロンプトなし）。
           - 使い方は README を参照してください。
           - SHA256: ``$hash``
 
-          ビルド: commit ${{ github.sha }}（GitHub Actions ``windows-latest``、.NET 11）。
+          ビルド: commit ${{ github.sha }}（GitHub Actions ``windows-latest``、.NET 11 Native AOT）。
           "@
           if ($tag -match '-') {
             $flags = @('--prerelease')
@@ -86,4 +93,4 @@ jobs:
             $flags += @('--verify-tag')
           }
           $notes | Set-Content -Encoding utf8 notes.md
-          gh release create $tag dist\llampipe.exe dist\llampipe.dll dist\llampipe.deps.json dist\llampipe.runtimeconfig.json dist\llampipe.exe.sha256 --title "llampipe $tag" --notes-file notes.md @flags
+          gh release create $tag dist\llampipe.exe dist\llampipe.exe.sha256 --title "llampipe $tag" --notes-file notes.md @flags

@@ -1,17 +1,23 @@
 using System.IO.Compression;
 using System.Net.Http;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Llampipe;
+
+// Source-generated JSON types for Native AOT compatibility.
+[JsonSerializable(typeof(List<GitHubRelease>))]
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+public partial class GitHubJsonContext : JsonSerializerContext;
+
+public sealed record GitHubAsset(string name, string browser_download_url);
+public sealed record GitHubRelease(string tag_name, List<GitHubAsset> assets);
 
 /// Auto-download of the latest llama.cpp Windows build.
 public static class LlamaCpp
 {
     private const string ReleasesApi = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20";
     private const string AssetPattern = "-bin-win-cpu-x64.zip";
-
-    private sealed record Asset(string name, string browser_download_url);
-    private sealed record Release(string tag_name, List<Asset> assets);
 
     public static string? CacheDir()
     {
@@ -30,7 +36,7 @@ public static class LlamaCpp
         using var response = await http.GetAsync(ReleasesApi).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         var json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-        var releases = JsonSerializer.Deserialize<List<Release>>(json)
+        var releases = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.ListGitHubRelease)
             ?? throw new InvalidOperationException("cannot parse GitHub response");
 
         foreach (var release in releases)

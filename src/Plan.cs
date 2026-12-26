@@ -10,6 +10,7 @@ public sealed class ServerPlan
     public List<ServerTunnel> Tunnels { get; } = new();
     public TimeSpan Retry { get; set; }
     public List<string> Notes { get; } = new();
+    public string? ModelPath { get; set; }
 }
 
 public sealed class RpcServerRequest
@@ -98,7 +99,11 @@ public static class PlanBuilder
         if (workers.Count > 1 && cli.ServerBind?.Port != null)
             throw new ArgumentException($"--bind {cli.ServerBind} sets one P2P port, but {workers.Count} workers need one port each");
 
-        var plan = new ServerPlan { Retry = TimeSpan.FromMilliseconds(cli.RetryMs) };
+        var plan = new ServerPlan
+        {
+            Retry = TimeSpan.FromMilliseconds(cli.RetryMs),
+            ModelPath = cli.ModelPath,
+        };
         var seenPeers = new HashSet<IPEndPoint>();
         var seenBinds = new HashSet<IPEndPoint>();
 

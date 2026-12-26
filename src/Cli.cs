@@ -17,6 +17,7 @@ public sealed class Cli
     public HostSpec? ServerBind { get; private set; }
     public IPEndPoint? ServerPeer { get; private set; }
     public IPEndPoint Listen { get; private set; } = new(IPAddress.Loopback, 50050);
+    public string? ModelPath { get; private set; }
 
     // Worker args
     public HostSpec? Main { get; private set; }
@@ -35,8 +36,8 @@ public sealed class Cli
 TCP tunnel for llama.cpp ggml-rpc-server using TCP simultaneous open
 
 Usage:
-  llampipe server <WORKER_IP[:PORT]>... [--bind IP[:PORT]] [--listen IP:PORT] [--retry-ms N] [-v]
-  llampipe server --bind IP:PORT --peer IP:PORT [--listen IP:PORT]   (0.1.0 form)
+  llampipe server <WORKER_IP[:PORT]>... [--bind IP[:PORT]] [--listen IP:PORT] [--model PATH] [--retry-ms N] [-v]
+  llampipe server --bind IP:PORT --peer IP:PORT [--listen IP:PORT] [--model PATH]   (0.1.0 form)
   llampipe worker <MAIN_IP[:PORT]> [--bind IP[:PORT]] [--target IP:PORT] [--rpc-server[=PATH]] [-- RPC_ARGS...]
   llampipe worker --bind IP:PORT --peer IP:PORT [--target IP:PORT]   (0.1.0 form)
 
@@ -114,6 +115,10 @@ build if ggml-rpc-server is not already available.
                 case "--listen":
                     if (cli.Command != Role.Server) throw new ArgumentException("--listen is only valid for server");
                     cli.Listen = Endpoint.ParseLoopbackEndPoint(RequireValue(args, ref i, arg));
+                    break;
+                case "--model":
+                    if (cli.Command != Role.Server) throw new ArgumentException("--model is only valid for server");
+                    cli.ModelPath = RequireValue(args, ref i, arg);
                     break;
                 case "--target":
                     if (cli.Command != Role.Worker) throw new ArgumentException("--target is only valid for worker");

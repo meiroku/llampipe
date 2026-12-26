@@ -7,7 +7,7 @@ on:
 
 jobs:
   windows:
-    name: Windows (.NET build and test)
+    name: Windows (.NET Native AOT build)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,17 +15,26 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '11.0.x'
+      - name: Install LLVM/Clang for Native AOT
+        shell: pwsh
+        run: |
+          # Native AOT on Windows requires Visual Studio Build Tools with C++ workload
+          # which is pre-installed on windows-latest runners
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
       - name: Restore dependencies
         run: dotnet restore -r win-x64
-      - name: Build
-        run: dotnet build --configuration Release --no-restore
-      - name: Publish
-        run: dotnet publish --configuration Release --self-contained false -r win-x64 --no-restore
+      - name: Publish (Native AOT)
+        run: dotnet publish --configuration Release --self-contained true -r win-x64 --no-restore
       - name: Verify executable
         shell: pwsh
         run: |
           $exe = "bin\Release\net11.0\win-x64\publish\llampipe.exe"
           if (-not (Test-Path $exe)) { Write-Error "EXE not found"; exit 1 }
+          # Verify no DLL dependencies
+          $dir = Split-Path $exe -Parent
+          $dlls = Get-ChildItem $dir -Filter "*.dll" -ErrorAction SilentlyContinue
+          if ($dlls) { Write-Error "DLLs found in publish directory: $dlls"; exit 1 }
           & $exe --version
           Get-FileHash $exe -Algorithm SHA256 | Format-List
       - name: Smoke test (help)
@@ -36,4 +45,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: llampipe-windows-x86_64
-          path: bin/Release/net11.0/win-x64/publish/
+          path: bin/Release/net11.0/win-x64/publish/llampipe.exe
