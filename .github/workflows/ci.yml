@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows (.NET build and test)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Restore dependencies
+        run: dotnet restore
+      - name: Build
+        run: dotnet build --configuration Release --no-restore
+      - name: Publish
+        run: dotnet publish --configuration Release --self-contained false -r win-x64 --no-restore
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = "bin\Release\net11.0\win-x64\publish\llampipe.exe"
+          if (-not (Test-Path $exe)) { Write-Error "EXE not found"; exit 1 }
+          & $exe --version
+          Get-FileHash $exe -Algorithm SHA256 | Format-List
+      - name: Smoke test (help)
+        shell: pwsh
+        run: |
+          $exe = "bin\Release\net11.0\win-x64\publish\llampipe.exe"
+          & $exe --help | Select-Object -First 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llampipe-windows-x86_64
+          path: bin/Release/net11.0/win-x64/publish/
