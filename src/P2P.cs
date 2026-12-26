@@ -7,6 +7,8 @@ namespace Llampipe;
 /// at the same time. No listener on the P2P port.
 public static class P2P
 {
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
+
     /// Checks that `bind` belongs to this PC (by temporarily binding it).
     public static void CheckBindAddress(IPEndPoint bind)
     {
@@ -32,20 +34,22 @@ public static class P2P
         string? lastError = null;
         var lastErrorTime = DateTime.MinValue;
 
+        Log.Info($"connecting with TCP simultaneous open ({bind} -> {peer})");
+
         while (true)
         {
             ct.ThrowIfCancellationRequested();
             attempt++;
             try
             {
+                Log.Debug($"connect attempt {attempt}");
                 var socket = await TryConnect(bind, peer, ct).ConfigureAwait(false);
-                if (attempt > 1)
-                    Log.Info($"P2P connected ({bind} <-> {peer}) after {attempt} attempt(s)");
+                Log.Info($"P2P connected ({bind} <-> {peer}) after {attempt} attempt(s)");
                 return socket;
             }
             catch (Exception e) when (e is SocketException or TimeoutException && !ct.IsCancellationRequested)
             {
-                var msg = e.Message;
+                var msg = $"{e.GetType().Name}: {e.Message}";
                 var now = DateTime.Now;
                 if (lastError != msg || now - lastErrorTime > TimeSpan.FromSeconds(10))
                 {
@@ -78,16 +82,29 @@ public static class P2P
             }
 
             socket.Bind(bind);
-            using var reg = ct.Register(() =>
+            Log.Debug($"bound to {bind}, connecting to {peer}");
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(ConnectTimeout);
+
+            try
             {
-                try { socket.Dispose(); } catch { }
-            });
-            await socket.ConnectAsync(peer.Address, peer.Port).WaitAsync(ct).ConfigureAwait(false);
+                await socket.ConnectAsync(peer.Address, peer.Port).WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException($"connect to {peer} timed out after {ConnectTimeout.TotalSeconds}s");
+            }
+
+            if (!socket.Connected)
+                throw new SocketException((int)SocketError.NotConnected);
+
+            Log.Debug($"connected: {socket.LocalEndPoint} <-> {socket.RemoteEndPoint}");
             return socket;
         }
         catch
         {
-            socket.Dispose();
+            try { socket.Dispose(); } catch { }
             throw;
         }
     }

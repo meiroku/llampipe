@@ -39,10 +39,9 @@ public static class Worker
             var p2pSocket = await P2P.ConnectLoop(plan.Bind, plan.Peer, plan.Retry, ct).ConfigureAwait(false);
             try
             {
-                using var p2pStream = new NetworkStream(p2pSocket, ownsSocket: false);
                 using var tunnel = new TcpTunnel(p2pSocket);
 
-                var peerRole = await Handshake.ExchangedHello(p2pStream, Handshake.RoleWorker, ct).ConfigureAwait(false);
+                var peerRole = await Handshake.ExchangedHello(tunnel.Stream, Handshake.RoleWorker, ct).ConfigureAwait(false);
                 if (peerRole != Handshake.RoleServer)
                     throw new InvalidDataException($"peer role 0x{peerRole:X2} is not server");
 

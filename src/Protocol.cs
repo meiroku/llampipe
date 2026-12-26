@@ -122,6 +122,16 @@ public sealed class TcpTunnel : IDisposable
         _stream = new NetworkStream(socket, ownsSocket: false);
     }
 
+    /// Creates a tunnel from an existing stream (used after HELLO handshake).
+    public TcpTunnel(Socket socket, NetworkStream stream)
+    {
+        _socket = socket;
+        _stream = stream;
+    }
+
+    /// The underlying stream, for HELLO handshake before frame exchange.
+    public NetworkStream Stream => _stream;
+
     public async Task<(byte type, byte[] payload)> NextFrame(CancellationToken ct)
     {
         return await Frames.RecvFrame(_stream, ct).ConfigureAwait(false);
