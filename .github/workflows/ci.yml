@@ -16,7 +16,7 @@ jobs:
         with:
           dotnet-version: '11.0.x'
       - name: Restore dependencies
-        run: dotnet restore
+        run: dotnet restore -r win-x64
       - name: Build
         run: dotnet build --configuration Release --no-restore
       - name: Publish

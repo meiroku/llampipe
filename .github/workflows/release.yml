@@ -33,7 +33,7 @@ jobs:
         with:
           dotnet-version: '11.0.x'
       - name: Restore dependencies
-        run: dotnet restore
+        run: dotnet restore -r win-x64
       - name: Build and publish
         run: dotnet publish --configuration Release --self-contained false -r win-x64 --no-restore
 
